@@ -3,7 +3,7 @@
 # Akis
 
 **Fast, native HTTP/HTTPS web framework for [Nili](https://github.com/ibrahimnosql/nili).**  
-Clean routing, SSR templates, HMAC sessions, WebSockets, and 41k+ req/s — no external dependencies.
+Clean routing, SSR templates, HMAC sessions, and HTTP/HTTPS streaming and WebSockets without a proxy or `curl` subprocess.
 
 ![Nili](https://img.shields.io/badge/language-Nili-38bdf8?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux-1e293b?style=flat-square&logo=linux&logoColor=white)
@@ -55,7 +55,7 @@ For single-process apps with shared state, use `app.listen("127.0.0.1", u16(8080
 | **Router** | `src/router.nili` | First-segment bucketed routing, `:param` & `*wildcard`, route groups, `HEAD` → `GET` fallback, `OPTIONS` `204` + `Allow`, RFC 9110 `405` |
 | **Templates** | `src/template.nili` | Auto-escaped `{{var}}`, raw `{{{html}}}`, `{% if %}...{% else %}...{% endif %}`, layout composition |
 | **Sessions** | `src/session.nili` | Pure-Nili SHA-256 & HMAC-SHA256 signed cookies with constant-time verify (`HttpOnly`, `Secure`, `SameSite`) |
-| **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming and SSE over HTTP or HTTPS, RFC 6455 WebSockets |
+| **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming, SSE, and WebSocket on HTTP and HTTPS listeners |
 | **Worker Pool** | `src/workers.nili` | Safe multi-threaded `std.thread.each` server — Nili statically verifies handlers share no mutable globals |
 | **Static Files** | `src/static_files.nili` | Linux `openat2`-confined binary serving without symlink traversal (up to 8 MiB, Linux 5.6+) |
 | **Core Server** | `src/akis.nili` | HTTP/1.1 Keep-Alive, strict request limits, multipart uploads, forms, JSON, cookies, custom 404, native HTTPS |
@@ -75,10 +75,14 @@ Measured on Linux x86-64 loopback (`-O3`, HTTP/1.1 Keep-Alive via `make bench`):
 ## Running Tests & Building
 
 ```sh
-make test      # unit tests + HTTP, TLS, SSR, RFC 9110, and worker-pool integration suite
+make test      # unit tests + Linux integrations, including HTTPS streaming and WSS
 make bench     # multi-worker Keep-Alive throughput & latency benchmark
-make examples  # build all 4 examples with -O3 into build/
+make examples  # build the examples with -O3 into build/
 ```
+
+Use a Nili compiler that provides `std.http.Stream` and its WebSocket methods.
+Override it with `NILI=/path/to/nili/build/nili`. The test and example targets
+need the system OpenSSL and SQLite link libraries.
 
 ![Akis Test Suite](assets/akis-terminal.png)
 
@@ -88,7 +92,7 @@ make examples  # build all 4 examples with -O3 into build/
 | --- | --- |
 | [`examples/ssr_blog.nili`](examples/ssr_blog.nili) | **Akis Notes** — dark-mode SSR app with templates, HMAC cookie login, HTML forms, static CSS, and `/api/notes` |
 | [`examples/rest_api.nili`](examples/rest_api.nili) | REST CRUD (`/items`), route groups (`/api/v1/ping`), multipart uploads, rate limiter, streaming, WebSocket, and HTTPS |
-| [`examples/realtime_sse.nili`](examples/realtime_sse.nili) | Server-Sent Events (`/events`) + WebSocket echo (`/ws`) |
+| [`examples/realtime_sse.nili`](examples/realtime_sse.nili) | Server-Sent Events (`/events`) and WebSocket echo (`/ws`) on either HTTP or HTTPS |
 | [`examples/bench_server.nili`](examples/bench_server.nili) | Stateless 4-worker server used by `make bench` |
 
 ## Documentation

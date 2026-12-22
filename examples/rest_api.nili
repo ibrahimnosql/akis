@@ -1,7 +1,6 @@
 // Akis Kemal/Flask-style example application:
 //   declarative routes, before/after middleware, params, query strings,
 //   forms, JSON, cookies, static files, chunked streaming, WebSocket & custom 404.
-import std.net;
 import std.http;
 import std.json;
 import std.os;
@@ -174,7 +173,7 @@ func stream_events(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
     return akis.stream_end(conn, i32(2000));
 }
 
-func ws_echo(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+func ws_echo(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
     mut message = akis.ws_recv(conn, i32(3000))?;
     while message.opcode != http.WsOpcode.Close {
         match message.opcode {
@@ -182,13 +181,12 @@ func ws_echo(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
                 value = text.from_bytes(&message.payload)?;
                 akis.ws_send_text(conn, f"akis:{value}", i32(2000))?;
             }
-            http.WsOpcode.Binary => { http.ws_send(conn, http.WsOpcode.Binary, &message.payload, false, i32(2000))?; }
-            http.WsOpcode.Ping => { http.ws_send(conn, http.WsOpcode.Pong, &message.payload, false, i32(2000))?; }
+            http.WsOpcode.Binary => { conn.ws_send(http.WsOpcode.Binary, &message.payload, i32(2000))?; }
             _ => {}
         }
         message = akis.ws_recv(conn, i32(3000))?;
     }
-    return http.ws_send(conn, http.WsOpcode.Close, &message.payload, false, i32(2000));
+    return conn.ws_send(http.WsOpcode.Close, &message.payload, i32(2000));
 }
 
 func main() {

@@ -48,6 +48,18 @@ guards still run, and `after` hooks can decorate any buffered rejection.
 For the realtime example, `build/realtime_sse PORT_FILE 0 CERT.pem KEY.pem`
 serves `/events` over HTTPS on the port written to `PORT_FILE`.
 
+## WebSocket over HTTP and HTTPS
+
+Register a `func(&http.Stream, &akis.Ctx) -> Result[int, String]` with `app.ws`.
+The same handler serves `ws://` on `app.listen` and `wss://` on
+`app.listen_tls`. The `before` guard runs before the upgrade; configure it
+to enforce any origin or authentication policy the application needs.
+`akis.ws_recv` returns complete messages, answers Ping frames, and limits
+incoming messages to 8 MiB. Use `akis.ws_send_text` for text or
+`conn.ws_send(opcode, &payload, timeout_ms)` for binary and control frames.
+When the handler receives Close, echo the payload with a Close frame and
+return. The connection does not return to HTTP after an upgrade.
+
 ## Multi-Threaded Worker Pool (`src/workers.nili`)
 
 `workers.serve(&app, host, port, workers, port_file, max_per_worker)` uses Nili's safe `std.thread.each`. The compiler statically proves at compile time that no route handler mutates shared global state across worker threads. Stateful single-process demos continue to use `app.listen(...)` / `app.listen_n(...)`.

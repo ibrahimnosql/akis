@@ -170,6 +170,14 @@ python3 "$root/tests/shutdown.py" "$nili"
 # 15c. Verified TLS with separate, incrementally delivered SSE and chunked responses.
 python3 "$root/tests/https_streaming.py" "$nili"
 
+# 15d. Verified WebSocket upgrades and messages on the HTTPS listener.
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 25s sh "$root/examples/run.sh" "$tmp/wsport" 11 "$tmp/public" "$tmp/cert.pem" "$tmp/key.pem" &
+spid=$!
+tries=0
+while [ ! -s "$tmp/wsport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+python3 "$root/tests/wss.py" "$(cat "$tmp/wsport")" "$tmp/cert.pem"
+wait "$spid"
+
 # 16. Router RFC 9110 semantics (HEAD, OPTIONS, 405 + Allow header)
 AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/rport" 3 "$tmp/public" "$tmp/site" >/dev/null 2>&1 &
 spid=$!
