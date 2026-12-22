@@ -29,7 +29,7 @@ func main() {
 - **Middleware**: `app.before(fn)` receives the canonical path and route params and can reject HTTP, static, streaming or WebSocket requests. `app.after(fn)` receives buffered responses, including rejections and custom 404s; streaming and upgrade handlers write their own headers.
 - **Rich `Ctx`**: `param`, `query`, `header`, `cookie`, `form` (URL-decoded `+`/`%XX`), `body_str`, `json` (`std.json`)
 - **Rich `Res`**: `ok`, `text`, `html`, `json_res`, `redirect`, `no_content`, `bad_request`, `unauthorized`, `forbidden`, `not_found`, `set_header`, `set_cookie`
-- **Static files**: `app.static_dir("/static", "public")` with MIME detection and `..` / `\0` / `\` traversal blocking
+- **Static files**: `app.static_dir("/static", "public")`. The longest matching mount serves binary files and its root `index.html`. Linux `openat2` confines each open beneath the configured root without following symlinks. Only regular files up to 8 MiB are served; static mounts require Linux 5.6 or later.
 - **Chunked streaming & WebSockets**: `app.stream(...)` and `app.ws(...)` (RFC 6455)
 - **Custom 404 handler**: `app.on_not_found(fn)`
 

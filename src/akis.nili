@@ -5,6 +5,7 @@ import std.http;
 import std.json;
 import std.os;
 import std.text;
+import src.static_files;
 
 pub struct Param {
     name: String,
@@ -347,7 +348,8 @@ func mime_type(path: str) -> str {
     if path.ends_with(".json") { return "application/json"; }
     if path.ends_with(".svg") { return "image/svg+xml"; }
     if path.ends_with(".png") { return "image/png"; }
-    return "text/plain; charset=utf-8";
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8"; }
+    return "application/octet-stream";
 }
 
 struct Route {
@@ -374,8 +376,16 @@ struct Selection {
 }
 
 struct StaticMount {
-    prefix: String,
+    prefix: Vec[String],
     dir: String,
+}
+
+func has_prefix(path: &Vec[String], prefix: &Vec[String]) -> bool {
+    if len(prefix) > len(path) { return false; }
+    for i in 0..len(prefix) {
+        if path[i] != prefix[i] { return false; }
+    }
+    return true;
 }
 
 pub struct App {
@@ -447,7 +457,8 @@ impl App {
     }
 
     func static_dir(mut self, prefix: str, fs_dir: str) {
-        self.statics.push(StaticMount { prefix: String.from(prefix), dir: String.from(fs_dir) });
+        segments = split_segments(prefix, true).unwrap();
+        self.statics.push(StaticMount { prefix: segments, dir: String.from(fs_dir) });
     }
 
     func before(mut self, mw: func(&Ctx) -> Option[Res]) {
@@ -462,30 +473,33 @@ impl App {
         self.not_found_handler = handler;
     }
 
-    func serve_static(&self, path: str) -> Option[Res] {
-        for mount in self.statics {
-            mut pfx = mount.prefix.clone();
-            if pfx.ends_with("/") && len(pfx) > 1 { pfx = pfx.slice(0, len(pfx) - 1); }
-            if path == pfx || path.starts_with(f"{pfx}/") {
-                mut rel = if len(path) > len(pfx) { path.slice(len(pfx) + 1, len(path)) } else { String.from("index.html") };
-                if rel == "" { rel = String.from("index.html"); }
-                if rel.contains("..") || rel.contains("\0") || rel.contains("\\") {
-                    return Some(forbidden("path traversal rejected"));
-                }
-                full = os.path_join(&mount.dir, &rel);
-                match read_file(&full) {
-                    Ok(content) => {
-                        mut headers: Vec[http.Header] = Vec.new();
-                        headers.push(http.Header { name: String.from("Content-Type"), value: String.from(mime_type(&rel)) });
-                        return Some(Res { status: 200, reason: String.from("OK"), headers: headers, body: str_bytes(&content) });
-                    }
-                    Err(_) => {
-                        return Some(not_found());
-                    }
-                }
+    func serve_static(&self, path: &Vec[String]) -> Option[Res] {
+        mut selected = -1;
+        mut prefix_len = -1;
+        for i in 0..len(self.statics) {
+            size = len(self.statics[i].prefix);
+            if size > prefix_len && has_prefix(path, &self.statics[i].prefix) {
+                selected = i;
+                prefix_len = size;
             }
         }
-        return None;
+        if selected < 0 { return None; }
+
+        relative = if prefix_len == len(path) { String.from("index.html") } else { join_segments(path, prefix_len) };
+        match static_files.read_regular(self.statics[selected].dir, relative) {
+            static_files.File.Bytes(body) => {
+                mut headers: Vec[http.Header] = Vec.new();
+                headers.push(http.Header { name: String.from("Content-Type"), value: String.from(mime_type(relative)) });
+                return Some(Res { status: 200, reason: String.from("OK"), headers: headers, body: body });
+            }
+            static_files.File.Missing => { return None; }
+            static_files.File.TooLarge => {
+                return Some(text(503, "Service Unavailable", "static file exceeds the serving limit"));
+            }
+            static_files.File.Unavailable => {
+                return Some(text(503, "Service Unavailable", "static file cannot be served"));
+            }
+        }
     }
 
     func select(&self, ctx: &Ctx) -> Selection {
@@ -538,7 +552,7 @@ impl App {
             }
             Action.Fallback => {
                 if ctx.req.method == "GET" {
-                    if let Some(res) = self.serve_static(ctx.req.path) {
+                    if let Some(res) = self.serve_static(&ctx.segments) {
                         return self.write(conn, &ctx, res);
                     }
                 }

@@ -8,8 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 cp -R "$root/src" "$tmp/src"
 cp "$root/tests/request_targets.nili" "$tmp/request_targets.nili"
 "$nili" test "$tmp/request_targets.nili"
-mkdir -p "$tmp/public"
-printf '<h1>Hello from Akis static</h1>\n' > "$tmp/public/index.html"
+python3 "$root/tests/static_files.py" prepare "$tmp"
 
 cat > "$tmp/client.nili" <<'EOF'
 import std.http;
@@ -94,7 +93,7 @@ EOF
 
 "$nili" build "$tmp/client.nili" -o "$tmp/client"
 
-AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 40s sh "$root/examples/run.sh" "$tmp/port" 23 "$tmp/public" &
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 40s sh "$root/examples/run.sh" "$tmp/port" 35 "$tmp/public" "$tmp/site" &
 spid=$!
 trap 'kill "$spid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
@@ -107,4 +106,5 @@ test -s "$tmp/port" || { echo 'Akis did not publish a listening port' >&2; exit 
 port=$(cat "$tmp/port")
 timeout -k 1s 15s "$tmp/client" "$port"
 python3 "$root/tests/http_pipeline.py" "$port"
+python3 "$root/tests/static_files.py" check "$port"
 wait "$spid"

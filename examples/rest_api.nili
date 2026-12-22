@@ -131,6 +131,7 @@ func main() {
     app.ws("/ws", ws_echo);
     app.ws("/admin/ws", ws_echo);
     app.static_dir("/static", &static_root);
+    if arg_count() > 4 { app.static_dir("/", arg(4)); }
     app.on_not_found(custom_404);
 
     app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();

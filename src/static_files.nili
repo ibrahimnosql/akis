@@ -1,0 +1,78 @@
+// Linux static file I/O. Resolve a relative name beneath an opened root, never through a symlink.
+struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+
+// Linux statx UAPI: fixed 256-byte structure on all supported hosts.
+struct FileInfo {
+    mask: u32,
+    block_size: u32,
+    attributes: u64,
+    links: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    spare: u16,
+    inode: u64,
+    size: u64,
+    remaining: [u64; 26],
+}
+
+extern func openat(dir: i32, path: str, flags: i32) -> i32;
+extern func syscall(number: int, dir: int, path: str, how: *OpenHow, size: uint) -> int;
+extern func statx(fd: i32, path: str, flags: i32, mask: u32, info: *FileInfo) -> i32;
+extern func read(fd: i32, bytes: *u8, capacity: uint) -> int;
+extern func close(fd: i32) -> i32;
+extern func __errno_location() -> *i32;
+
+MAX_BYTES = 8 * 1024 * 1024;
+OPEN_FLAGS = i32(0x80800); // O_RDONLY | O_CLOEXEC | O_NONBLOCK
+OPENAT2 = 437;
+STATX_TYPE_SIZE = u32(0x201);
+
+pub enum File { Bytes(Vec[u8]), Missing, TooLarge, Unavailable }
+
+ikwid func read_bytes(fd: i32) -> File {
+    mut bytes: Vec[u8] = Vec.new();
+    mut chunk: [u8; 8192] = [0; 8192];
+    // One extra byte distinguishes EOF at the limit from a growing file.
+    mut count = read(fd, ptr_to(chunk[0]), uint(len(chunk)));
+    while count != 0 {
+        if count < 0 {
+            if __errno_location().read() != 4 { return File.Unavailable; } // EINTR
+        } else {
+            if count > MAX_BYTES - len(bytes) { return File.TooLarge; }
+            for i in 0..count { bytes.push(chunk[i]); }
+        }
+        count = read(fd, ptr_to(chunk[0]), uint(min(len(chunk), MAX_BYTES - len(bytes) + 1)));
+    }
+    return File.Bytes(bytes);
+}
+
+pub func read_regular(root: str, relative: str) -> File {
+    if root == "" || relative == "" || root.contains("\0") || relative.contains("\0") { return File.Missing; }
+    ikwid {
+        dir = openat(-100, root, OPEN_FLAGS); // AT_FDCWD
+        if dir < 0 { return File.Missing; }
+        defer close(dir);
+
+        how = OpenHow { flags: u64(OPEN_FLAGS), mode: 0, resolve: 0x0c }; // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+        opened = syscall(OPENAT2, int(dir), relative, ptr_to(how), 24);
+        if opened < 0 {
+            error = __errno_location().read();
+            if error == 2 || error == 13 || error == 18 || error == 20 || error == 40 {
+                return File.Missing; // missing, inaccessible, outside the root, or symlink
+            }
+            return File.Unavailable;
+        }
+        fd = i32(opened);
+        defer close(fd);
+
+        mut info = FileInfo { mask: 0, block_size: 0, attributes: 0, links: 0, uid: 0, gid: 0,
+                              mode: 0, spare: 0, inode: 0, size: 0, remaining: [0; 26] };
+        if statx(fd, "", 0x1000, STATX_TYPE_SIZE, ptr_to(info)) != 0 || (info.mask & u32(1)) == 0 {
+            return File.Unavailable;
+        }
+        if (info.mode & u16(0xf000)) != u16(0x8000) { return File.Missing; }
+        if (info.mask & u32(0x200)) != 0 && info.size > u64(MAX_BYTES) { return File.TooLarge; }
+        return read_bytes(fd);
+    }
+}
