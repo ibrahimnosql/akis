@@ -8,6 +8,74 @@ import std.os;
 import std.text;
 import src.akis;
 
+struct Item {
+    id: int,
+    name: String,
+}
+
+// The serial demo server stores items only for the lifetime of this process.
+mut items: Vec[Item] = Vec.new();
+mut next_item_id = 1;
+
+func encode_item(id: int, name: str) -> String {
+    return f"{{\"id\":{id},\"name\":{json.quote(name)}}}";
+}
+
+func request_item_name(ctx: &akis.Ctx) -> Option[String] {
+    if let Ok(body) = ctx.json() {
+        if let Some(name) = json.text_at(&body, "name") {
+            if len(name) <= 200 && name.trim() != "" { return Some(name); }
+        }
+    }
+    return None;
+}
+
+func invalid_item_name() -> akis.Res {
+    return akis.bad_request("name must be a nonempty JSON string of at most 200 bytes");
+}
+
+func list_items(ctx: &akis.Ctx) -> akis.Res {
+    mut body = String.from("[");
+    for i in 0..len(items) {
+        if i > 0 { body.push(","); }
+        body.push(encode_item(items[i].id, items[i].name));
+    }
+    body.push("]");
+    return akis.json_res(200, "OK", body);
+}
+
+func create_item(ctx: &akis.Ctx) -> akis.Res {
+    if let Some(name) = request_item_name(ctx) {
+        id = next_item_id;
+        next_item_id += 1;
+        mut response = akis.json_res(201, "Created", encode_item(id, name));
+        response.set_header("Location", f"/items/{id}");
+        items.push(Item { id: id, name: name });
+        return response;
+    }
+    return invalid_item_name();
+}
+
+func item_action(ctx: &akis.Ctx) -> akis.Res {
+    id = parse_int(ctx.param("id").unwrap_or(String.new())).unwrap_or(0);
+    if id < 1 { return akis.bad_request("item id must be a positive integer"); }
+    for i in 0..len(items) {
+        if items[i].id != id { continue; }
+        method = ctx.method();
+        if method == "GET" { return akis.json_res(200, "OK", encode_item(id, items[i].name)); }
+        if method == "PUT" {
+            if let Some(name) = request_item_name(ctx) {
+                items[i].name = name;
+                return akis.json_res(200, "OK", encode_item(id, items[i].name));
+            }
+            return invalid_item_name();
+        }
+        items.remove(i);
+        return akis.json_res(200, "OK", "{\"deleted\":true}");
+    }
+    return akis.not_found();
+}
+
 func require_admin_key(ctx: &akis.Ctx) -> Option[akis.Res] {
     path = ctx.path();
     if path == "/admin" || path.starts_with("/admin/") {
@@ -125,6 +193,11 @@ func main() {
     app.post("/form", handle_form);
     app.post("/json", handle_json);
     app.get("/cookie", handle_cookie);
+    app.get("/items", list_items);
+    app.post("/items", create_item);
+    app.get("/items/:id", item_action);
+    app.put("/items/:id", item_action);
+    app.delete("/items/:id", item_action);
     app.get("/admin/secret", admin_secret);
     app.stream("/stream", stream_events);
     app.stream("/admin/stream", stream_events);

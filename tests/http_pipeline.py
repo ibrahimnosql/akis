@@ -46,6 +46,38 @@ def run(port):
     assert request('GET', '/health')[0] == 200
     print('Akis request validation, stream/upgrade middleware, and connection recovery passed')
 
+    media = {'Content-Type': 'application/json'}
+
+    def resource(method, path, status, name=None):
+        data = json.dumps({'name': name}) if name is not None else None
+        received, headers, body = request(method, path, data, media)
+        assert received == status, (method, path, received, body)
+        return json.loads(body), headers
+
+    assert resource('GET', '/items', 200)[0] == []
+    assert resource('POST', '/items', 400, '  ')[0]['error']
+    assert resource('POST', '/items', 400, 'x' * 201)[0]['error']
+    assert resource('POST', '/items', 400, 'é' * 101)[0]['error']
+
+    initial = 'blue "widget" \\ previous\nline'
+    created, headers = resource('POST', '/items', 201, initial)
+    assert created == {'id': 1, 'name': initial} and headers['Location'] == '/items/1'
+    assert resource('GET', '/items', 200)[0] == [created]
+    assert resource('GET', '/items/1', 200)[0] == created
+
+    updated, _ = resource('PUT', '/items/1', 200, 'repaired')
+    assert updated == {'id': 1, 'name': 'repaired'}
+    assert resource('GET', '/items/1', 200)[0] == updated
+    assert resource('GET', '/items/0', 400)[0]['error']
+    assert resource('PUT', '/items/999', 404, 'missing')[0]['error']
+    assert resource('DELETE', '/items/1', 200)[0] == {'deleted': True}
+    assert resource('GET', '/items/1', 404)[0]['error']
+    assert resource('GET', '/items', 200)[0] == []
+    at_limit = 'é' * 100
+    successor, headers = resource('POST', '/items', 201, at_limit)
+    assert successor == {'id': 2, 'name': at_limit} and headers['Location'] == '/items/2'
+    print('Akis declarative REST CRUD, JSON validation, and Location headers passed')
+
 
 if __name__ == '__main__':
     run(int(sys.argv[1]))

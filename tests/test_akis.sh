@@ -93,7 +93,7 @@ EOF
 
 "$nili" build "$tmp/client.nili" -o "$tmp/client"
 
-AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 40s sh "$root/examples/run.sh" "$tmp/port" 35 "$tmp/public" "$tmp/site" &
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 40s sh "$root/examples/run.sh" "$tmp/port" 50 "$tmp/public" "$tmp/site" &
 spid=$!
 trap 'kill "$spid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 

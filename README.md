@@ -41,3 +41,5 @@ sh tests/test_akis.sh /path/to/nili/build/nili
 ```
 
 The demo binds loopback on an ephemeral port. `AKIS_DEMO_KEY` is required only for the demo's `/admin` routes; an unset or empty key denies access. The server decodes URL segments once, rejects malformed targets with `400`, and handles one connection at a time. Failed reads, writes, stream handlers and WebSocket handlers only close their current connection.
+
+The demo's `/items` resource supports `GET` (list) and `POST` (create); `/items/:id` supports `GET`, `PUT` and `DELETE`. Create and update accept a JSON `name` string (nonblank, at most 200 UTF-8 bytes). Creation returns `201` with a `Location` header. Items are in memory and disappear when the demo exits.
