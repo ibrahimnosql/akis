@@ -261,3 +261,13 @@ print("Akis multi-threaded worker pool passed (4 workers x 4 concurrent clients 
 PY
 kill "$spid" 2>/dev/null || true
 wait "$spid" 2>/dev/null || true
+
+# 19. Multipart with an independent client and a byte-for-byte response.
+cp "$root/tests/upload_echo.nili" "$tmp/upload_echo.nili"
+"$nili" build "$tmp/upload_echo.nili" -o "$tmp/upload_echo"
+timeout -k 1s 15s "$tmp/upload_echo" "$tmp/uport" 13 &
+spid=$!
+tries=0
+while [ ! -s "$tmp/uport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+python3 "$root/tests/multipart.py" "$(cat "$tmp/uport")"
+wait "$spid"

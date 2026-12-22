@@ -1,0 +1,27 @@
+import src.akis;
+
+func upload(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.multipart() {
+        Ok(parsed) => {
+            mut parts = parsed;
+            if len(parts) != 2 { return akis.bad_request("expected exactly two parts"); }
+            file = parts.remove(0);
+            note = parts.remove(0);
+            if file.name != "file" || note.name != "note" || len(note.data) != 0 || note.filename != "" {
+                return akis.bad_request("unexpected part metadata");
+            }
+            mut response = akis.ok("");
+            response.set_header("X-Filename", file.filename);
+            response.set_header("X-Part-Type", file.content_type);
+            response.body = file.data;
+            return response;
+        }
+        Err(error) => { return akis.bad_request(error); }
+    }
+}
+
+func main() {
+    mut app = akis.new();
+    app.post("/upload", upload);
+    app.listen_n("127.0.0.1", u16(0), arg(1), parse_int(arg(2)).unwrap()).unwrap();
+}

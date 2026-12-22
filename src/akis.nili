@@ -48,30 +48,14 @@ impl RateLimiter {
     }
 }
 
-func extract_quoted_param(header: str, key: str) -> String {
-    needle = f"{key}=\"";
-    match header.find(&needle) {
-        Some(idx) => {
-            rest = header.slice(idx + len(needle), len(header));
-            match rest.find("\"") {
-                Some(end) => { return rest.slice(0, end); }
-                None => {}
-            }
-        }
-        None => {}
-    }
-    return String.new();
-}
-
-func find_bytes(data: &Vec[u8], start: int, needle: str) -> int {
-    nb = needle.bytes();
-    nlen = len(nb);
-    if nlen == 0 || start < 0 || len(data) - start < nlen { return -1; }
-    limit = len(data) - nlen + 1;
+func find_bytes(data: &Vec[u8], needle: &Vec[u8], start: int, end: int) -> int {
+    nlen = len(needle);
+    limit = end - nlen + 1;
+    if start >= limit { return -1; }
     for i in start..limit {
         mut ok = true;
         for j in 0..nlen {
-            if data[i + j] != nb[j] { ok = false; break; }
+            if data[i + j] != needle[j] { ok = false; break; }
         }
         if ok { return i; }
     }
@@ -91,18 +75,6 @@ func bytes_slice(src: &Vec[u8], start: int, end: int) -> Vec[u8] {
     mut out: Vec[u8] = Vec.new();
     for i in start..end { out.push(src[i]); }
     return out;
-}
-
-func bytes_text(src: &Vec[u8], start: int, end: int) -> String {
-    piece = bytes_slice(src, start, end);
-    match text.from_bytes(&piece) {
-        Ok(s) => { return s; }
-        Err(_) => {
-            mut out = String.new();
-            for b in piece { out.push_char(char(b)); }
-            return out;
-        }
-    }
 }
 
 pub struct Param {
@@ -194,6 +166,181 @@ func ascii_equal(a: str, b: str) -> bool {
     return true;
 }
 
+struct MimeValue {
+    kind: String,
+    params: Vec[Param],
+}
+
+impl MimeValue {
+    func param(&self, key: str) -> Option[String] {
+        for entry in self.params {
+            if ascii_equal(entry.name, key) { return Some(entry.value.clone()); }
+        }
+        return None;
+    }
+}
+
+func is_ows(b: u8) -> bool {
+    return b == 32 || b == 9;
+}
+
+func mime_token(bytes: &Vec[u8], start: int, end: int) -> bool {
+    if start == end { return false; }
+    symbols = "!#$%&'*+-.^_`|~".bytes();
+    for i in start..end {
+        b = lower_byte(bytes[i]);
+        if (b >= u8('a') && b <= u8('z')) || (b >= u8('0') && b <= u8('9')) { continue; }
+        mut found = false;
+        for ch in symbols {
+            if ch == b { found = true; break; }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+func parse_mime_value(input: str) -> Result[MimeValue, String] {
+    bytes = input.bytes();
+    semi = input.find(";").unwrap_or(len(bytes));
+    kind = input.slice(0, semi).trim();
+    mut params: Vec[Param] = Vec.new();
+    mut pos = semi;
+    while pos < len(bytes) {
+        pos += 1;
+        while pos < len(bytes) && is_ows(bytes[pos]) { pos += 1; }
+        start = pos;
+        while pos < len(bytes) && bytes[pos] != u8('=') && bytes[pos] != u8(';') && !is_ows(bytes[pos]) { pos += 1; }
+        if !mime_token(&bytes, start, pos) { return Err(String.from("invalid multipart parameter")); }
+        key = input.slice(start, pos);
+        for param in params {
+            if ascii_equal(param.name, key) { return Err(String.from("duplicate multipart parameter")); }
+        }
+        while pos < len(bytes) && is_ows(bytes[pos]) { pos += 1; }
+        if pos == len(bytes) || bytes[pos] != u8('=') { return Err(String.from("invalid multipart parameter")); }
+        pos += 1;
+        while pos < len(bytes) && is_ows(bytes[pos]) { pos += 1; }
+        mut value = String.new();
+        if pos < len(bytes) && bytes[pos] == u8('"') {
+            pos += 1;
+            mut chunk = pos;
+            while pos < len(bytes) && bytes[pos] != u8('"') {
+                if bytes[pos] == u8('\\') {
+                    value.push(input.slice(chunk, pos));
+                    pos += 1;
+                    if pos == len(bytes) { break; }
+                    chunk = pos;
+                }
+                pos += 1;
+            }
+            if pos == len(bytes) { return Err(String.from("unterminated multipart parameter")); }
+            value.push(input.slice(chunk, pos));
+            pos += 1;
+        } else {
+            first = pos;
+            while pos < len(bytes) && bytes[pos] != u8(';') && !is_ows(bytes[pos]) { pos += 1; }
+            if !mime_token(&bytes, first, pos) { return Err(String.from("invalid multipart parameter")); }
+            value = input.slice(first, pos);
+        }
+        while pos < len(bytes) && is_ows(bytes[pos]) { pos += 1; }
+        if pos < len(bytes) && bytes[pos] != u8(';') { return Err(String.from("invalid multipart parameter")); }
+        params.push(Param { name: key, value: value });
+    }
+    return Ok(MimeValue { kind: kind, params: params });
+}
+
+func multipart_boundary(content_type: str) -> Result[String, String] {
+    media = parse_mime_value(content_type)?;
+    if !ascii_equal(media.kind, "multipart/form-data") {
+        return Err(String.from("expected multipart/form-data"));
+    }
+    boundary = media.param("boundary").unwrap_or(String.new());
+    if len(boundary) == 0 || len(boundary) > 70 || boundary.ends_with(" ") {
+        return Err(String.from("invalid multipart boundary"));
+    }
+    extra = "'()+_,-./:=? ".bytes();
+    for b in boundary.bytes() {
+        lower = lower_byte(b);
+        if (lower >= u8('a') && lower <= u8('z')) || (b >= u8('0') && b <= u8('9')) { continue; }
+        mut found = false;
+        for ch in extra {
+            if ch == b { found = true; break; }
+        }
+        if !found { return Err(String.from("invalid multipart boundary")); }
+    }
+    return Ok(boundary);
+}
+
+func multipart_metadata(raw: str) -> Result[FormPart, String] {
+    mut name = String.new();
+    mut filename = String.new();
+    mut content_type = String.new();
+    for line in raw.split("\r\n") {
+        for b in line.bytes() {
+            if b == 127 || (b < 32 && b != 9) { return Err(String.from("invalid multipart header")); }
+        }
+        colon = line.find(":").unwrap_or(0);
+        if !mime_token(&line.bytes(), 0, colon) { return Err(String.from("invalid multipart header")); }
+        field = line.slice(0, colon);
+        value = line.slice(colon + 1, len(line)).trim();
+        if ascii_equal(field, "content-disposition") {
+            if name != "" { return Err(String.from("duplicate multipart disposition")); }
+            disposition = parse_mime_value(value)?;
+            name = disposition.param("name").unwrap_or(String.new());
+            if !ascii_equal(disposition.kind, "form-data") || name == "" {
+                return Err(String.from("invalid multipart disposition"));
+            }
+            filename = disposition.param("filename").unwrap_or(String.new());
+        } else if ascii_equal(field, "content-type") {
+            if value == "" || content_type != "" { return Err(String.from("invalid multipart content type")); }
+            content_type = value;
+        }
+    }
+    if name == "" { return Err(String.from("missing multipart disposition")); }
+    if content_type == "" { content_type = String.from("application/octet-stream"); }
+    return Ok(FormPart { name: name, filename: filename, content_type: content_type, data: Vec.new() });
+}
+
+func multipart_crlf(data: &Vec[u8], i: int) -> bool {
+    return len(data) - i >= 2 && data[i] == u8('\r') && data[i + 1] == u8('\n');
+}
+
+func multipart_end(data: &Vec[u8], i: int) -> bool {
+    return len(data) - i >= 2 && data[i] == u8('-') && data[i + 1] == u8('-') &&
+           (i + 2 == len(data) || multipart_crlf(data, i + 2));
+}
+
+func parse_multipart(content_type: str, data: &Vec[u8]) -> Result[Vec[FormPart], String] {
+    boundary = multipart_boundary(content_type)?;
+    start = f"--{boundary}".bytes();
+    delimiter = f"\r\n--{boundary}".bytes();
+    separator = "\r\n\r\n".bytes();
+    mut pos = len(start);
+    if find_bytes(data, &start, 0, min(len(data), pos)) != 0 {
+        return Err(String.from("missing opening multipart delimiter"));
+    }
+    mut parts: Vec[FormPart] = Vec.new();
+    while !multipart_end(data, pos) {
+        if !multipart_crlf(data, pos) { return Err(String.from("invalid multipart delimiter")); }
+        if len(parts) >= 128 { return Err(String.from("too many multipart parts")); }
+        pos += 2;
+        head = find_bytes(data, &separator, pos, min(len(data), pos + 8192));
+        if head < 0 { return Err(String.from("missing or oversized multipart headers")); }
+        header = text.from_bytes(&bytes_slice(data, pos, head))?;
+        mut part = multipart_metadata(header)?;
+        begin = head + len(separator);
+        mut end = find_bytes(data, &delimiter, begin, len(data));
+        while end >= 0 {
+            pos = end + len(delimiter);
+            if multipart_crlf(data, pos) || multipart_end(data, pos) { break; }
+            end = find_bytes(data, &delimiter, end + 1, len(data));
+        }
+        if end < 0 { return Err(String.from("missing closing multipart delimiter")); }
+        part.data = bytes_slice(data, begin, end);
+        parts.push(part);
+    }
+    return Ok(parts);
+}
+
 func parse_cookies(header_val: str) -> Vec[Param] {
     mut out: Vec[Param] = Vec.new();
     for pair in header_val.split(";") {
@@ -277,61 +424,10 @@ impl Ctx {
     }
 
     func multipart(&self) -> Result[Vec[FormPart], String] {
-        mut ct = String.new();
-        match self.req.header("content-type") {
-            Some(v) => { ct = v; }
-            None => { return Err(String.from("missing Content-Type header")); }
+        if let Some(content_type) = self.req.header("content-type") {
+            return parse_multipart(content_type, &self.req.body);
         }
-        mut boundary = String.new();
-        match ct.find("boundary=") {
-            Some(idx) => {
-                mut b = ct.slice(idx + 9, len(ct)).trim();
-                match b.find(";") {
-                    Some(semi) => { b = b.slice(0, semi).trim(); }
-                    None => {}
-                }
-                if b.starts_with("\"") && b.ends_with("\"") && len(b) >= 2 {
-                    b = b.slice(1, len(b) - 1);
-                }
-                boundary = b;
-            }
-            None => { return Err(String.from("missing multipart boundary")); }
-        }
-        delim = f"--{boundary}";
-        mut out: Vec[FormPart] = Vec.new();
-        mut pos = find_bytes(&self.req.body, 0, &delim);
-        while pos >= 0 {
-            pos += len(delim);
-            if pos + 2 <= len(self.req.body) && self.req.body[pos] == u8('-') && self.req.body[pos + 1] == u8('-') { break; }
-            if pos + 2 <= len(self.req.body) && self.req.body[pos] == u8('\r') && self.req.body[pos + 1] == u8('\n') { pos += 2; }
-            head_end = find_bytes(&self.req.body, pos, "\r\n\r\n");
-            if head_end < 0 { break; }
-            head_txt = bytes_text(&self.req.body, pos, head_end);
-            data_start = head_end + 4;
-            next_delim = find_bytes(&self.req.body, data_start, &delim);
-            if next_delim < 0 { break; }
-            mut data_end = next_delim;
-            if data_end >= 2 && self.req.body[data_end - 2] == u8('\r') && self.req.body[data_end - 1] == u8('\n') { data_end -= 2; }
-            mut name = String.new();
-            mut filename = String.new();
-            mut ptype = String.from("application/octet-stream");
-            for raw_line in head_txt.split("\r\n") {
-                line = raw_line.clone();
-                low = lower_str(&line);
-                if low.starts_with("content-disposition:") {
-                    name = extract_quoted_param(&line, "name");
-                    filename = extract_quoted_param(&line, "filename");
-                } else if low.starts_with("content-type:") {
-                    match line.find(":") {
-                        Some(colon) => { ptype = line.slice(colon + 1, len(line)).trim(); }
-                        None => {}
-                    }
-                }
-            }
-            out.push(FormPart { name: name, filename: filename, content_type: ptype, data: bytes_slice(&self.req.body, data_start, data_end) });
-            pos = next_delim;
-        }
-        return Ok(out);
+        return Err(String.from("missing Content-Type header"));
     }
 }
 
