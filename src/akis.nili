@@ -1,11 +1,105 @@
 // Akis: Crystal Kemal / Flask-style declarative native web framework for Nili.
 // Built directly on std.net, std.http, std.json and std.text.
 import std.net;
+import std.tls;
 import std.http;
 import std.json;
 import std.os;
 import std.text;
 import src.static_files;
+
+pub struct FormPart {
+    name: String,
+    filename: String,
+    content_type: String,
+    data: Vec[u8],
+}
+
+pub struct RateLimiter {
+    max_req: int,
+    window_ms: int,
+    window_start: int,
+    count: int,
+}
+
+pub func rate_limiter(max_req: int, window_ms: int) -> RateLimiter {
+    return RateLimiter {
+        max_req: max(1, max_req),
+        window_ms: max(100, window_ms),
+        window_start: os.now_ms(),
+        count: 0,
+    };
+}
+
+impl RateLimiter {
+    func allow(mut self) -> bool {
+        now = os.now_ms();
+        if now - self.window_start >= self.window_ms {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= self.max_req { return false; }
+        self.count += 1;
+        return true;
+    }
+}
+
+func extract_quoted_param(header: str, key: str) -> String {
+    needle = f"{key}=\"";
+    match header.find(&needle) {
+        Some(idx) => {
+            rest = header.slice(idx + len(needle), len(header));
+            match rest.find("\"") {
+                Some(end) => { return rest.slice(0, end); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return String.new();
+}
+
+func find_bytes(data: &Vec[u8], start: int, needle: str) -> int {
+    nb = needle.bytes();
+    nlen = len(nb);
+    if nlen == 0 || start < 0 || len(data) - start < nlen { return -1; }
+    limit = len(data) - nlen + 1;
+    for i in start..limit {
+        mut ok = true;
+        for j in 0..nlen {
+            if data[i + j] != nb[j] { ok = false; break; }
+        }
+        if ok { return i; }
+    }
+    return -1;
+}
+
+func lower_str(s: str) -> String {
+    mut out = String.new();
+    for b in s.bytes() {
+        if b >= u8('A') && b <= u8('Z') { out.push_char(char(b + u8(32))); }
+        else { out.push_char(char(b)); }
+    }
+    return out;
+}
+
+func bytes_slice(src: &Vec[u8], start: int, end: int) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for i in start..end { out.push(src[i]); }
+    return out;
+}
+
+func bytes_text(src: &Vec[u8], start: int, end: int) -> String {
+    piece = bytes_slice(src, start, end);
+    match text.from_bytes(&piece) {
+        Ok(s) => { return s; }
+        Err(_) => {
+            mut out = String.new();
+            for b in piece { out.push_char(char(b)); }
+            return out;
+        }
+    }
+}
 
 pub struct Param {
     name: String,
@@ -177,6 +271,64 @@ impl Ctx {
         body = self.req.body_string()?;
         return json.parse(&body);
     }
+
+    func multipart(&self) -> Result[Vec[FormPart], String] {
+        mut ct = String.new();
+        match self.req.header("content-type") {
+            Some(v) => { ct = v; }
+            None => { return Err(String.from("missing Content-Type header")); }
+        }
+        mut boundary = String.new();
+        match ct.find("boundary=") {
+            Some(idx) => {
+                mut b = ct.slice(idx + 9, len(ct)).trim();
+                match b.find(";") {
+                    Some(semi) => { b = b.slice(0, semi).trim(); }
+                    None => {}
+                }
+                if b.starts_with("\"") && b.ends_with("\"") && len(b) >= 2 {
+                    b = b.slice(1, len(b) - 1);
+                }
+                boundary = b;
+            }
+            None => { return Err(String.from("missing multipart boundary")); }
+        }
+        delim = f"--{boundary}";
+        mut out: Vec[FormPart] = Vec.new();
+        mut pos = find_bytes(&self.req.body, 0, &delim);
+        while pos >= 0 {
+            pos += len(delim);
+            if pos + 2 <= len(self.req.body) && self.req.body[pos] == u8('-') && self.req.body[pos + 1] == u8('-') { break; }
+            if pos + 2 <= len(self.req.body) && self.req.body[pos] == u8('\r') && self.req.body[pos + 1] == u8('\n') { pos += 2; }
+            head_end = find_bytes(&self.req.body, pos, "\r\n\r\n");
+            if head_end < 0 { break; }
+            head_txt = bytes_text(&self.req.body, pos, head_end);
+            data_start = head_end + 4;
+            next_delim = find_bytes(&self.req.body, data_start, &delim);
+            if next_delim < 0 { break; }
+            mut data_end = next_delim;
+            if data_end >= 2 && self.req.body[data_end - 2] == u8('\r') && self.req.body[data_end - 1] == u8('\n') { data_end -= 2; }
+            mut name = String.new();
+            mut filename = String.new();
+            mut ptype = String.from("application/octet-stream");
+            for raw_line in head_txt.split("\r\n") {
+                line = raw_line.clone();
+                low = lower_str(&line);
+                if low.starts_with("content-disposition:") {
+                    name = extract_quoted_param(&line, "name");
+                    filename = extract_quoted_param(&line, "filename");
+                } else if low.starts_with("content-type:") {
+                    match line.find(":") {
+                        Some(colon) => { ptype = line.slice(colon + 1, len(line)).trim(); }
+                        None => {}
+                    }
+                }
+            }
+            out.push(FormPart { name: name, filename: filename, content_type: ptype, data: bytes_slice(&self.req.body, data_start, data_end) });
+            pos = next_delim;
+        }
+        return Ok(out);
+    }
 }
 
 pub struct Res {
@@ -250,6 +402,12 @@ pub func unauthorized(message: str) -> Res {
 
 pub func forbidden(message: str) -> Res {
     return json_res(403, "Forbidden", f"{{\"error\":{json.quote(message)}}}");
+}
+
+pub func too_many_requests(message: str) -> Res {
+    mut res = json_res(429, "Too Many Requests", f"{{\"error\":{json.quote(message)}}}");
+    res.set_header("Retry-After", "1");
+    return res;
 }
 
 // Built-in after-middlewares.
@@ -396,6 +554,7 @@ pub struct App {
     befores: Vec[func(&Ctx) -> Option[Res]],
     afters: Vec[func(&Ctx, &mut Res)],
     not_found_handler: func(&Ctx) -> Res,
+    prefix: String,
     read_timeout_ms: i32,
     write_timeout_ms: i32,
 }
@@ -409,6 +568,7 @@ pub func new() -> App {
         befores: Vec.new(),
         afters: Vec.new(),
         not_found_handler: default_not_found,
+        prefix: String.new(),
         read_timeout_ms: i32(5000),
         write_timeout_ms: i32(5000),
     };
@@ -436,9 +596,106 @@ func websocket_requested(ctx: &Ctx) -> bool {
     return false;
 }
 
+func join_pattern(prefix: str, pattern: str) -> String {
+    if prefix == "" { return String.from(pattern); }
+    mut p = String.from(prefix);
+    if p.ends_with("/") { p = p.slice(0, len(p) - 1); }
+    if pattern == "/" { return p; }
+    if pattern.starts_with("/") { return f"{p}{pattern}"; }
+    return f"{p}/{pattern}";
+}
+
+func wants_keep_alive(req: &http.Request) -> bool {
+    if req.version != "HTTP/1.1" { return false; }
+    match req.header("connection") {
+        Some(v) => { return !lower_str(&v).contains("close"); }
+        None => { return true; }
+    }
+}
+
+func read_tls_request(stream: &tls.TlsStream, timeout_ms: i32) -> Result[http.Request, String] {
+    mut buf: Vec[u8] = Vec.new();
+    mut split = -1;
+    while split < 0 {
+        chunk = stream.read_timeout(4096, timeout_ms)?;
+        if len(chunk) == 0 { return Err(String.from("eof")); }
+        for b in chunk { buf.push(b); }
+        split = find_bytes(&buf, 0, "\r\n\r\n");
+        if split < 0 && len(buf) > 65536 { return Err(String.from("headers too large")); }
+    }
+    head_txt = bytes_text(&buf, 0, split);
+    lines = head_txt.split("\r\n");
+    if len(lines) == 0 { return Err(String.from("empty request")); }
+    parts = lines[0].words();
+    if len(parts) < 3 { return Err(String.from("invalid request line")); }
+    method = parts[0].clone();
+    target = parts[1].clone();
+    version = parts[2].clone();
+    mut path = target.clone();
+    mut query = String.new();
+    match target.find("?") {
+        Some(idx) => {
+            path = target.slice(0, idx);
+            query = target.slice(idx + 1, len(target));
+        }
+        None => {}
+    }
+    mut headers: Vec[http.Header] = Vec.new();
+    mut content_len = 0;
+    for i in 1..len(lines) {
+        line = lines[i].clone();
+        match line.find(":") {
+            Some(colon) => {
+                hn = line.slice(0, colon).trim();
+                hv = line.slice(colon + 1, len(line)).trim();
+                if lower_str(&hn) == "content-length" {
+                    if let Some(n) = parse_int(&hv) { content_len = max(0, n); }
+                }
+                headers.push(http.Header { name: hn, value: hv });
+            }
+            None => {}
+        }
+    }
+    mut body = bytes_slice(&buf, split + 4, len(buf));
+    while len(body) < content_len {
+        more = stream.read_timeout(min(content_len - len(body), 16384), timeout_ms)?;
+        if len(more) == 0 { return Err(String.from("truncated body")); }
+        for b in more { body.push(b); }
+    }
+    return Ok(http.Request { method: method, path: path, query: query, version: version, headers: headers, body: body });
+}
+
+func write_tls_response(stream: &tls.TlsStream, res: &Res, keep_alive: bool, timeout_ms: i32) -> Result[int, String] {
+    conn_val = if keep_alive { "keep-alive" } else { "close" };
+    mut head = f"HTTP/1.1 {res.status} {res.reason}\r\n";
+    mut has_len = false;
+    mut has_conn = false;
+    for h in res.headers {
+        low = lower_str(&h.name);
+        if low == "content-length" { has_len = true; }
+        if low == "connection" { has_conn = true; }
+        head.push(f"{h.name}: {h.value}\r\n");
+    }
+    if !has_len { head.push(f"Content-Length: {len(res.body)}\r\n"); }
+    if !has_conn { head.push(f"Connection: {conn_val}\r\n"); }
+    head.push("\r\n");
+    mut wire = str_bytes(&head);
+    for b in res.body { wire.push(b); }
+    return stream.write_all(&wire, timeout_ms);
+}
+
 impl App {
+    func set_prefix(mut self, prefix: str) {
+        self.prefix = String.from(prefix);
+    }
+
+    func clear_prefix(mut self) {
+        self.prefix = String.new();
+    }
+
     func route(mut self, method: str, pattern: str, handler: func(&Ctx) -> Res) {
-        self.routes.push(Route { method: String.from(method), pattern: String.from(pattern), handler: handler });
+        full = join_pattern(&self.prefix, pattern);
+        self.routes.push(Route { method: String.from(method), pattern: full, handler: handler });
     }
 
     func get(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("GET", pattern, handler); }
@@ -449,11 +706,13 @@ impl App {
     func options(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("OPTIONS", pattern, handler); }
 
     func stream(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
-        self.streams.push(StreamRoute { pattern: String.from(pattern), handler: handler });
+        full = join_pattern(&self.prefix, pattern);
+        self.streams.push(StreamRoute { pattern: full, handler: handler });
     }
 
     func ws(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
-        self.websockets.push(StreamRoute { pattern: String.from(pattern), handler: handler });
+        full = join_pattern(&self.prefix, pattern);
+        self.websockets.push(StreamRoute { pattern: full, handler: handler });
     }
 
     func static_dir(mut self, prefix: str, fs_dir: str) {
@@ -528,6 +787,8 @@ impl App {
     func write(&self, conn: &net.TcpStream, ctx: &Ctx, res: Res) -> Result[int, String] {
         mut response = res;
         for mw in self.afters { mw(ctx, &mut response); }
+        ka = wants_keep_alive(&ctx.req);
+        response.set_header("Connection", if ka { "keep-alive" } else { "close" });
         return http.write_response(conn, response.status, response.reason, &response.headers, &response.body, self.write_timeout_ms);
     }
 
@@ -561,6 +822,33 @@ impl App {
         }
     }
 
+    func dispatch_tls(&self, conn: &tls.TlsStream, context: Ctx, keep_alive: bool) -> Result[int, String] {
+        mut ctx = context;
+        selected = self.select(&ctx);
+        action = selected.action;
+        ctx.params = selected.params;
+        for mw in self.befores {
+            if let Some(early) = mw(&ctx) {
+                mut response = early;
+                for amw in self.afters { amw(&ctx, &mut response); }
+                return write_tls_response(conn, &response, keep_alive, self.write_timeout_ms);
+            }
+        }
+        mut res = not_found();
+        match action {
+            Action.Response(handler) => { res = handler(&ctx); }
+            Action.Fallback => {
+                if ctx.req.method == "GET" {
+                    if let Some(sres) = self.serve_static(&ctx.segments) { res = sres; }
+                    else { res = self.not_found_handler(&ctx); }
+                } else { res = self.not_found_handler(&ctx); }
+            }
+            _ => { res = bad_request("streaming/ws not supported on this TLS helper"); }
+        }
+        for amw in self.afters { amw(&ctx, &mut res); }
+        return write_tls_response(conn, &res, keep_alive, self.write_timeout_ms);
+    }
+
     func serve_request(&self, conn: &net.TcpStream) -> Result[int, String] {
         if let Ok(request) = http.read_request(conn, self.read_timeout_ms) {
             if let Ok(ctx) = make_ctx(request, Vec.new()) { return self.dispatch(conn, ctx); }
@@ -585,8 +873,89 @@ impl App {
             accept_ms = if max_requests > 0 { i32(15000) } else { i32(-1) };
             while max_requests <= 0 || served < max_requests {
                 using conn = listener.accept_timeout(accept_ms)? {
-                    served += 1;
-                    if let Err(error) = self.serve_request(&conn) { os.eprint(f"Akis connection: {error}"); }
+                    mut req_on_conn = 0;
+                    while max_requests <= 0 || served < max_requests {
+                        match http.read_request(&conn, self.read_timeout_ms) {
+                            Ok(request) => {
+                                req_on_conn += 1;
+                                served += 1;
+                                ka = wants_keep_alive(&request);
+                                match make_ctx(request, Vec.new()) {
+                                    Ok(ctx) => {
+                                        if let Err(error) = self.dispatch(&conn, ctx) {
+                                            os.eprint(f"Akis connection: {error}");
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        res = bad_request("invalid request");
+                                        http.write_response(&conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                                        break;
+                                    }
+                                }
+                                if !ka { break; }
+                            }
+                            Err(_) => {
+                                if req_on_conn == 0 {
+                                    served += 1;
+                                    res = bad_request("invalid request");
+                                    http.write_response(&conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(0);
+    }
+
+    func listen_tls(&self, host: str, port: u16, cert_file: str, key_file: str) -> Result[int, String] {
+        return self.listen_tls_n(host, port, cert_file, key_file, "", 0);
+    }
+
+    func listen_tls_n(&self, host: str, port: u16, cert_file: str, key_file: str, port_file: str, max_requests: int) -> Result[int, String] {
+        using listener = tls.listen(host, port, cert_file, key_file)? {
+            bound = listener.local_port();
+            if port_file != "" {
+                write_file(port_file, f"{bound}")?;
+            } else {
+                print(f"Akis TLS listening on https://{host}:{bound}");
+            }
+            mut served = 0;
+            accept_ms = if max_requests > 0 { i32(15000) } else { i32(-1) };
+            while max_requests <= 0 || served < max_requests {
+                using conn = listener.accept_timeout(accept_ms)? {
+                    while max_requests <= 0 || served < max_requests {
+                        match read_tls_request(&conn, self.read_timeout_ms) {
+                            Ok(request) => {
+                                served += 1;
+                                ka = wants_keep_alive(&request);
+                                match make_ctx(request, Vec.new()) {
+                                    Ok(ctx) => {
+                                        if let Err(error) = self.dispatch_tls(&conn, ctx, ka) {
+                                            os.eprint(f"Akis TLS connection: {error}");
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        res = bad_request("invalid request");
+                                        write_tls_response(&conn, &res, false, self.write_timeout_ms);
+                                        break;
+                                    }
+                                }
+                                if !ka { break; }
+                            }
+                            Err(_) => {
+                                if served == 0 {
+                                    res = bad_request("invalid request");
+                                    write_tls_response(&conn, &res, false, self.write_timeout_ms);
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

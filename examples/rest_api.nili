@@ -16,6 +16,7 @@ struct Item {
 // The serial demo server stores items only for the lifetime of this process.
 mut items: Vec[Item] = Vec.new();
 mut next_item_id = 1;
+mut limiter = akis.rate_limiter(2, 5000);
 
 func encode_item(id: int, name: str) -> String {
     return f"{{\"id\":{id},\"name\":{json.quote(name)}}}";
@@ -142,6 +143,27 @@ func admin_secret(ctx: &akis.Ctx) -> akis.Res {
     return akis.json_res(200, "OK", "{\"secret\":\"granted\"}");
 }
 
+func v1_ping(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(200, "OK", "{\"pong\":true}");
+}
+
+func handle_upload(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.multipart() {
+        Ok(parts) => {
+            if len(parts) == 0 { return akis.bad_request("no multipart parts"); }
+            return akis.json_res(200, "OK", f"{{\"filename\":{json.quote(&parts[0].filename)},\"bytes\":{len(parts[0].data)}}}");
+        }
+        Err(err) => { return akis.bad_request(&err); }
+    }
+}
+
+func handle_limited(ctx: &akis.Ctx) -> akis.Res {
+    if !limiter.allow() {
+        return akis.too_many_requests("rate limit exceeded");
+    }
+    return akis.json_res(200, "OK", "{\"ok\":true}");
+}
+
 func custom_404(ctx: &akis.Ctx) -> akis.Res {
     return akis.json_res(404, "Not Found", f"{{\"error\":\"route not found\",\"path\":{json.quote(ctx.path())}}}");
 }
@@ -173,6 +195,8 @@ func main() {
     mut port_file = String.new();
     mut max_requests = 0;
     mut static_root = String.from("public");
+    mut tls_cert = String.new();
+    mut tls_key = String.new();
     if arg_count() > 1 { port_file = arg(1); }
     if arg_count() > 2 {
         match parse_int(arg(2)) {
@@ -181,6 +205,7 @@ func main() {
         }
     }
     if arg_count() > 3 { static_root = arg(3); }
+    if arg_count() > 5 { tls_cert = arg(4); tls_key = arg(5); }
 
     mut app = akis.new();
     app.before(require_admin_key);
@@ -192,7 +217,12 @@ func main() {
     app.get("/hello/:name", greet);
     app.post("/form", handle_form);
     app.post("/json", handle_json);
+    app.post("/upload", handle_upload);
+    app.get("/limited", handle_limited);
     app.get("/cookie", handle_cookie);
+    app.set_prefix("/api/v1");
+    app.get("/ping", v1_ping);
+    app.clear_prefix();
     app.get("/items", list_items);
     app.post("/items", create_item);
     app.get("/items/:id", item_action);
@@ -204,8 +234,12 @@ func main() {
     app.ws("/ws", ws_echo);
     app.ws("/admin/ws", ws_echo);
     app.static_dir("/static", &static_root);
-    if arg_count() > 4 { app.static_dir("/", arg(4)); }
     app.on_not_found(custom_404);
 
-    app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+    if tls_cert != "" && tls_key != "" {
+        app.listen_tls_n("127.0.0.1", u16(0), &tls_cert, &tls_key, &port_file, max_requests).unwrap();
+    } else {
+        if arg_count() > 4 { app.static_dir("/", arg(4)); }
+        app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+    }
 }
