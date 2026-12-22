@@ -12,6 +12,7 @@ cp "$root/tests/test_modules.nili" "$tmp/test_modules.nili"
 "$nili" test "$tmp/test_modules.nili"
 cp "$root/tests/test_extensions.nili" "$tmp/test_extensions.nili"
 "$nili" test "$tmp/test_extensions.nili"
+python3 "$root/tests/scaffold.py" "$nili"
 python3 "$root/tests/static_files.py" prepare "$tmp"
 
 cat > "$tmp/client.nili" <<'EOF'

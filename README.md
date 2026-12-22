@@ -82,7 +82,7 @@ Measured on Linux x86-64 loopback (`-O3`, HTTP/1.1 Keep-Alive via `make bench`):
 make test      # unit tests + Linux integrations, including HTTPS streaming and WSS
 make bench     # multi-worker Keep-Alive throughput & latency benchmark
 make examples           # build the examples with -O3 into build/
-make new DIR=my-app     # scaffold a new Akis project via scripts/akis-new.sh
+make new DIR=my-app     # scaffold a new Akis project; target directory must not exist
 ```
 
 Use a Nili compiler that provides `std.http.Stream` and its WebSocket methods.

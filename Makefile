@@ -19,8 +19,9 @@ examples:
 		"$(NILI)" build "$$tmp/$$example.nili" -o "build/$$example" -O3 "$$@"; \
 	done
 
+export DIR
 new:
-	sh scripts/akis-new.sh "$(DIR)"
+	sh scripts/akis-new.sh "$$DIR"
 
 clean:
 	rm -rf build
