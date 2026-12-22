@@ -1,0 +1,183 @@
+// Akis: minimal native web framework for Nili over std.net, std.http and std.text.
+import std.net;
+import std.http;
+import std.text;
+
+pub struct Param {
+    name: String,
+    value: String,
+}
+
+pub struct Ctx {
+    req: http.Request,
+    params: Vec[Param],
+    query_params: Vec[Param],
+}
+
+impl Ctx {
+    func param(&self, name: str) -> Option[String] {
+        for p in self.params {
+            if p.name == name { return Some(p.value.clone()); }
+        }
+        return None;
+    }
+
+    func query(&self, name: str) -> Option[String] {
+        for q in self.query_params {
+            if q.name == name { return Some(q.value.clone()); }
+        }
+        return None;
+    }
+
+    func header(&self, name: str) -> Option[String] {
+        return self.req.header(name);
+    }
+
+    func body_str(&self) -> Result[String, String] {
+        return self.req.body_string();
+    }
+}
+
+pub struct Res {
+    status: int,
+    reason: String,
+    headers: Vec[http.Header],
+    body: Vec[u8],
+}
+
+func str_bytes(s: str) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for b in s.bytes() { out.push(b); }
+    return out;
+}
+
+impl Res {
+    func set_header(mut self, name: str, value: str) {
+        self.headers.push(http.Header { name: String.from(name), value: String.from(value) });
+    }
+}
+
+pub func text(status: int, reason: str, body: str) -> Res {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Content-Type"), value: String.from("text/plain; charset=utf-8") });
+    return Res { status: status, reason: String.from(reason), headers: headers, body: str_bytes(body) };
+}
+
+pub func json(status: int, reason: str, body: str) -> Res {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Content-Type"), value: String.from("application/json") });
+    return Res { status: status, reason: String.from(reason), headers: headers, body: str_bytes(body) };
+}
+
+pub func not_found() -> Res {
+    return json(404, "Not Found", "{\"error\":\"not found\"}");
+}
+
+pub func bad_request(message: str) -> Res {
+    return json(400, "Bad Request", f"{{\"error\":\"{message}\"}}");
+}
+
+func split_segments(path: str) -> Vec[String] {
+    mut out: Vec[String] = Vec.new();
+    mut trimmed = String.from(path);
+    if trimmed.starts_with("/") { trimmed = trimmed.slice(1, len(trimmed)); }
+    if trimmed.ends_with("/") && len(trimmed) > 0 { trimmed = trimmed.slice(0, len(trimmed) - 1); }
+    if trimmed == "" { return out; }
+    for part in trimmed.split("/") {
+        if part != "" { out.push(part.clone()); }
+    }
+    return out;
+}
+
+// Match a route pattern supporting static segments, :param captures, and *rest wildcards.
+pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
+    pat = split_segments(pattern);
+    actual = split_segments(path);
+    mut params: Vec[Param] = Vec.new();
+    mut i = 0;
+    while i < len(pat) {
+        p = pat[i].clone();
+        if p.starts_with("*") {
+            mut rest = String.new();
+            for j in i..len(actual) {
+                if j > i { rest.push("/"); }
+                rest.push(actual[j].clone());
+            }
+            params.push(Param { name: p.slice(1, len(p)), value: rest });
+            return Some(params);
+        }
+        if i >= len(actual) {
+            return None;
+        }
+        if p.starts_with(":") {
+            params.push(Param { name: p.slice(1, len(p)), value: actual[i].clone() });
+        } else if p != actual[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if len(actual) != len(pat) {
+        return None;
+    }
+    return Some(params);
+}
+
+pub func parse_query(query: str) -> Vec[Param] {
+    mut out: Vec[Param] = Vec.new();
+    if query == "" { return out; }
+    for pair in query.split("&") {
+        if pair == "" { continue; }
+        match pair.find("=") {
+            Some(idx) => {
+                out.push(Param { name: pair.slice(0, idx), value: pair.slice(idx + 1, len(pair)) });
+            }
+            None => {
+                out.push(Param { name: pair.clone(), value: String.new() });
+            }
+        }
+    }
+    return out;
+}
+
+pub func make_ctx(req: http.Request, params: Vec[Param]) -> Ctx {
+    qp = parse_query(&req.query);
+    return Ctx { req: req, params: params, query_params: qp };
+}
+
+pub func apply_default_headers(res: &mut Res, method: str, server_name: str) {
+    res.headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from(server_name) });
+    res.headers.push(http.Header { name: String.from("X-Request-Method"), value: String.from(method) });
+}
+
+pub func write_res(stream: &net.TcpStream, res: &Res, timeout_ms: i32) -> Result[int, String] {
+    return http.write_response(stream, res.status, &res.reason, &res.headers, &res.body, timeout_ms);
+}
+
+pub func stream_start(stream: &net.TcpStream, status: int, reason: str, content_type: str, timeout_ms: i32) -> Result[int, String] {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Content-Type"), value: String.from(content_type) });
+    headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from("Akis") });
+    return http.write_chunked_start(stream, status, reason, &headers, timeout_ms);
+}
+
+pub func stream_chunk(stream: &net.TcpStream, text_chunk: str, timeout_ms: i32) -> Result[int, String] {
+    data = str_bytes(text_chunk);
+    return http.write_chunk(stream, &data, timeout_ms);
+}
+
+pub func stream_end(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
+    return http.write_chunked_end(stream, timeout_ms);
+}
+
+pub func ws_upgrade(stream: &net.TcpStream, req: &http.Request, timeout_ms: i32) -> Result[int, String] {
+    return http.ws_upgrade(stream, req, timeout_ms);
+}
+
+pub func ws_send_text(stream: &net.TcpStream, message: str, timeout_ms: i32) -> Result[int, String] {
+    data = str_bytes(message);
+    return http.ws_send(stream, http.WsOpcode.Text, &data, false, timeout_ms);
+}
+
+pub func ws_recv(stream: &net.TcpStream, timeout_ms: i32) -> Result[http.WsMessage, String] {
+    return http.ws_recv(stream, timeout_ms);
+}

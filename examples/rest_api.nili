@@ -1,0 +1,137 @@
+// Example Akis application: REST/CRUD, middleware, chunked streaming, WebSocket, and graceful shutdown.
+import std.net;
+import std.http;
+import std.text;
+import src.akis;
+
+struct Item {
+    id: int,
+    name: String,
+    active: bool,
+}
+
+func items_json(items: &Vec[Item]) -> String {
+    mut out = String.from("[");
+    mut first = true;
+    for item in items {
+        if !item.active { continue; }
+        if !first { out.push(","); }
+        first = false;
+        out.push(f"{{\"id\":{item.id},\"name\":\"{item.name}\"}}");
+    }
+    out.push("]");
+    return out;
+}
+
+func main() {
+    mut port_file = String.new();
+    mut max_requests = 0;
+    if arg_count() > 1 { port_file = arg(1); }
+    if arg_count() > 2 {
+        match parse_int(arg(2)) {
+            Some(n) => { max_requests = n; }
+            None => {}
+        }
+    }
+
+    mut items: Vec[Item] = Vec.new();
+    mut next_id = 1;
+    mut served = 0;
+
+    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
+        port = listener.local_addr().port;
+        if port_file != "" {
+            write_file(port_file, f"{port}").unwrap();
+        } else {
+            print(f"Akis listening on http://127.0.0.1:{port}");
+        }
+
+        while max_requests <= 0 || served < max_requests {
+            using conn = listener.accept_timeout(i32(10000)).unwrap() {
+                req = http.read_request(&conn, i32(3000)).unwrap();
+                served += 1;
+
+                if req.method == "GET" && req.path == "/stream" {
+                    akis.stream_start(&conn, 200, "OK", "text/plain; charset=utf-8", i32(2000)).unwrap();
+                    akis.stream_chunk(&conn, "akis-", i32(2000)).unwrap();
+                    akis.stream_chunk(&conn, "stream-", i32(2000)).unwrap();
+                    akis.stream_chunk(&conn, "ok", i32(2000)).unwrap();
+                    akis.stream_end(&conn, i32(2000)).unwrap();
+                    continue;
+                }
+
+                if req.method == "GET" && req.path == "/ws" {
+                    akis.ws_upgrade(&conn, &req, i32(2000)).unwrap();
+                    while true {
+                        msg = akis.ws_recv(&conn, i32(3000)).unwrap();
+                        match msg.opcode {
+                            http.WsOpcode.Close => {
+                                empty: Vec[u8] = Vec.new();
+                                http.ws_send(&conn, http.WsOpcode.Close, &empty, false, i32(2000)).unwrap();
+                                break;
+                            }
+                            http.WsOpcode.Text => {
+                                t = text.from_bytes(&msg.payload).unwrap();
+                                akis.ws_send_text(&conn, f"akis:{t}", i32(2000)).unwrap();
+                            }
+                            _ => {
+                                http.ws_send(&conn, msg.opcode, &msg.payload, false, i32(2000)).unwrap();
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                method = req.method.clone();
+                path = req.path.clone();
+                mut res = akis.not_found();
+
+                if method == "GET" && path == "/health" {
+                    res = akis.json(200, "OK", "{\"status\":\"ok\"}");
+                } else if method == "GET" && path == "/items" {
+                    res = akis.json(200, "OK", items_json(&items));
+                } else if method == "POST" && path == "/items" {
+                    body = req.body_string().unwrap();
+                    id = next_id;
+                    next_id += 1;
+                    items.push(Item { id: id, name: body.clone(), active: true });
+                    res = akis.json(201, "Created", f"{{\"id\":{id},\"name\":\"{body}\"}}");
+                } else {
+                    match akis.match_route("/items/:id", &path) {
+                        Some(params) => {
+                            ctx = akis.make_ctx(req, params);
+                            id_str = ctx.param("id").unwrap();
+                            match parse_int(&id_str) {
+                                Some(target_id) => {
+                                    mut found = -1;
+                                    for i in 0..len(items) {
+                                        if items[i].active && items[i].id == target_id {
+                                            found = i;
+                                            break;
+                                        }
+                                    }
+                                    if found < 0 {
+                                        res = akis.not_found();
+                                    } else if method == "GET" {
+                                        res = akis.json(200, "OK", f"{{\"id\":{items[found].id},\"name\":\"{items[found].name}\"}}");
+                                    } else if method == "DELETE" {
+                                        items[found].active = false;
+                                        res = akis.json(200, "OK", "{\"deleted\":true}");
+                                    }
+                                }
+                                None => {
+                                    res = akis.bad_request("invalid id");
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+
+                // Middleware: attach standard framework headers.
+                akis.apply_default_headers(&mut res, &method, "Akis");
+                akis.write_res(&conn, &res, i32(2000)).unwrap();
+            }
+        }
+    }
+}
