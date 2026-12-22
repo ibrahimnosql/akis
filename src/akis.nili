@@ -2,6 +2,7 @@
 import std.net;
 import std.http;
 import std.text;
+import std.json;
 
 pub struct Param {
     name: String,
@@ -74,7 +75,7 @@ pub func not_found() -> Res {
 }
 
 pub func bad_request(message: str) -> Res {
-    return json(400, "Bad Request", f"{{\"error\":\"{message}\"}}");
+    return json(400, "Bad Request", f"{{\"error\":{json.quote(message)}}}");
 }
 
 func hex_digit(byte: u8) -> int {
@@ -213,6 +214,30 @@ pub func apply_default_headers(res: &mut Res, method: str, server_name: str) {
 
 pub func write_res(stream: &net.TcpStream, res: &Res, timeout_ms: i32) -> Result[int, String] {
     return http.write_response(stream, res.status, &res.reason, &res.headers, &res.body, timeout_ms);
+}
+
+pub enum ConnectionResult { Served, Rejected, Failed(String) }
+
+// Listener errors go to the accept loop. Request and handler errors close only this connection.
+pub func serve_one(listener: &net.TcpListener, accept_ms: i32, io_ms: i32,
+                   handler: &func(&net.TcpStream, http.Request) -> Result[int, String]) -> Result[ConnectionResult, String] {
+    using stream = listener.accept_timeout(accept_ms)? {
+        match http.read_request(&stream, io_ms) {
+            Ok(request) => {
+                match handler(&stream, request) {
+                    Ok(_) => { return Ok(ConnectionResult.Served); }
+                    Err(error) => { return Ok(ConnectionResult.Failed(error)); }
+                }
+            }
+            Err(_) => {
+                response = bad_request("invalid request");
+                match write_res(&stream, &response, io_ms) {
+                    Ok(_) => { return Ok(ConnectionResult.Rejected); }
+                    Err(error) => { return Ok(ConnectionResult.Failed(error)); }
+                }
+            }
+        }
+    }
 }
 
 pub func stream_start(stream: &net.TcpStream, status: int, reason: str, content_type: str, timeout_ms: i32) -> Result[int, String] {

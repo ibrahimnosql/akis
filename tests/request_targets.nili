@@ -1,5 +1,7 @@
 import src.akis;
 import std.http;
+import std.json;
+import std.text;
 
 func test_routes_decode_once() {
     root = akis.match_route("/", "/").unwrap();
@@ -44,5 +46,14 @@ func test_query_decodes_pairs_and_preserves_order() {
 func test_query_rejects_bad_escapes() {
     for query in ["q=%", "q=%a", "q=%zz", "%00=x", "q=%00", "q=%FF"] {
         if let Ok(_) = akis.parse_query(query) { panic(f"invalid query accepted: {query}"); }
+    }
+}
+
+func test_error_response_handles_json_characters() {
+    message = "one \"quote\", a \\ and a newline\n";
+    response = akis.bad_request(message);
+    parsed = json.parse(text.from_bytes(&response.body).unwrap()).unwrap();
+    if response.status != 400 || json.text_at(&parsed, "error").unwrap() != message {
+        panic("bad_request did not preserve the error text");
     }
 }
