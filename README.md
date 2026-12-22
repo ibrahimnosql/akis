@@ -5,7 +5,7 @@
 ## Features
 
 - Static, `:param`, and `*wildcard` route matching (`match_route`)
-- Query-string parsing and typed request context (`Ctx`)
+- UTF-8 percent decoding for path segments and query parameters, with a typed request context (`Ctx`)
 - Response builders (`text`, `json`, `not_found`, `with_header`)
 - Middleware helpers (`apply_default_headers`)
 - Chunked HTTP/1.1 streaming (`stream_start`, `stream_chunk`, `stream_end`)
@@ -19,6 +19,8 @@ src/akis.nili          # Core framework library
 examples/rest_api.nili # REST/CRUD + middleware + streaming + WebSocket example
 tests/test_akis.sh     # End-to-end loopback integration test suite
 ```
+
+Path matching accepts a single optional trailing slash. It rejects empty internal segments, dot segments, and encoded path separators rather than treating them as equivalent routes. Wildcards must be terminal. Query parsing decodes `%HH` and treats `+` as a space; path parameters keep literal `+`. `parse_query` and `make_ctx` return errors on malformed input. `Ctx.query` returns the first value for a repeated key.
 
 ## Quick Test
 

@@ -99,29 +99,32 @@ func main() {
                 } else {
                     match akis.match_route("/items/:id", &path) {
                         Some(params) => {
-                            ctx = akis.make_ctx(req, params);
-                            id_str = ctx.param("id").unwrap();
-                            match parse_int(&id_str) {
-                                Some(target_id) => {
-                                    mut found = -1;
-                                    for i in 0..len(items) {
-                                        if items[i].active && items[i].id == target_id {
-                                            found = i;
-                                            break;
+                            if let Ok(ctx) = akis.make_ctx(req, params) {
+                                id_str = ctx.param("id").unwrap();
+                                match parse_int(&id_str) {
+                                    Some(target_id) => {
+                                        mut found = -1;
+                                        for i in 0..len(items) {
+                                            if items[i].active && items[i].id == target_id {
+                                                found = i;
+                                                break;
+                                            }
+                                        }
+                                        if found < 0 {
+                                            res = akis.not_found();
+                                        } else if method == "GET" {
+                                            res = akis.json(200, "OK", f"{{\"id\":{items[found].id},\"name\":\"{items[found].name}\"}}");
+                                        } else if method == "DELETE" {
+                                            items[found].active = false;
+                                            res = akis.json(200, "OK", "{\"deleted\":true}");
                                         }
                                     }
-                                    if found < 0 {
-                                        res = akis.not_found();
-                                    } else if method == "GET" {
-                                        res = akis.json(200, "OK", f"{{\"id\":{items[found].id},\"name\":\"{items[found].name}\"}}");
-                                    } else if method == "DELETE" {
-                                        items[found].active = false;
-                                        res = akis.json(200, "OK", "{\"deleted\":true}");
+                                    None => {
+                                        res = akis.bad_request("invalid id");
                                     }
                                 }
-                                None => {
-                                    res = akis.bad_request("invalid id");
-                                }
+                            } else {
+                                res = akis.bad_request("invalid query");
                             }
                         }
                         None => {}

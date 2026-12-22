@@ -5,12 +5,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# Copy project layout to temp dir with root-relative import so `import src.akis` resolves cleanly.
-cat > "$tmp/app.nili" <<EOF
-import src.akis;
-EOF
-cp -r "$root/src" "$tmp/src"
+# Keep imports relative to the sample and test file.
+cp -R "$root/src" "$tmp/src"
 cp "$root/examples/rest_api.nili" "$tmp/rest_api.nili"
+cp "$root/tests/request_targets.nili" "$tmp/request_targets.nili"
+"$nili" test "$tmp/request_targets.nili"
 
 cat > "$tmp/client.nili" <<'EOF'
 import std.http;
@@ -38,6 +37,12 @@ func main() {
 
     g = http.get(f"{base}/items/1", &headers).unwrap();
     if g.status != 200 || !g.body.contains("widget") { panic(f"GET /items/1 failed: {g.status} {g.body}"); }
+
+    encoded = http.get(f"{base}/items/%31?ref=%26", &headers).unwrap();
+    if encoded.status != 200 || encoded.body != g.body { panic("encoded path did not reach the same item"); }
+
+    invalid = http.get(f"{base}/items/1?q=%GG", &headers).unwrap();
+    if invalid.status != 400 { panic("malformed query did not get 400"); }
 
     d = http.request("DELETE", f"{base}/items/1", &headers, "").unwrap();
     if d.status != 200 || !d.body.contains("true") { panic(f"DELETE /items/1 failed: {d.status} {d.body}"); }
@@ -70,7 +75,7 @@ EOF
 "$nili" build "$tmp/rest_api.nili" -o "$tmp/server"
 "$nili" build "$tmp/client.nili" -o "$tmp/client"
 
-"$tmp/server" "$tmp/port" 8 &
+"$tmp/server" "$tmp/port" 10 &
 spid=$!
 trap 'kill "$spid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 

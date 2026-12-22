@@ -77,41 +77,91 @@ pub func bad_request(message: str) -> Res {
     return json(400, "Bad Request", f"{{\"error\":\"{message}\"}}");
 }
 
-func split_segments(path: str) -> Vec[String] {
-    mut out: Vec[String] = Vec.new();
-    mut trimmed = String.from(path);
-    if trimmed.starts_with("/") { trimmed = trimmed.slice(1, len(trimmed)); }
-    if trimmed.ends_with("/") && len(trimmed) > 0 { trimmed = trimmed.slice(0, len(trimmed) - 1); }
-    if trimmed == "" { return out; }
-    for part in trimmed.split("/") {
-        if part != "" { out.push(part.clone()); }
-    }
-    return out;
+func hex_digit(byte: u8) -> int {
+    if byte >= u8('0') && byte <= u8('9') { return int(byte) - int('0'); }
+    if byte >= u8('a') && byte <= u8('f') { return 10 + int(byte) - int('a'); }
+    if byte >= u8('A') && byte <= u8('F') { return 10 + int(byte) - int('A'); }
+    return -1;
 }
 
-// Match a route pattern supporting static segments, :param captures, and *rest wildcards.
-pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
-    pat = split_segments(pattern);
-    actual = split_segments(path);
+func decode_component(raw: str, query: bool) -> Result[String, String] {
+    bytes = raw.bytes();
+    mut decoded: Vec[u8] = Vec.new();
+    mut changed = false;
+    mut at = 0;
+    while at < len(bytes) {
+        start = at;
+        mut byte = bytes[at];
+        at += 1;
+        if byte == u8('%') {
+            if at + 1 >= len(bytes) { return Err(String.from("incomplete percent escape")); }
+            high = hex_digit(bytes[at]);
+            low = hex_digit(bytes[at + 1]);
+            if high < 0 || low < 0 { return Err(String.from("invalid percent escape")); }
+            byte = u8(high * 16 + low);
+            at += 2;
+        } else if query && byte == u8('+') {
+            byte = u8(' ');
+        }
+        if byte < 32 || byte == 127 || (!query && (byte == u8('/') || byte == u8('\\'))) {
+            return Err(String.from("invalid character in request target"));
+        }
+        if !changed && (at - start > 1 || byte != bytes[start]) {
+            for i in 0..start { decoded.push(bytes[i]); }
+            changed = true;
+        }
+        if changed { decoded.push(byte); }
+    }
+    if changed { return text.from_bytes(&decoded); }
+    return Ok(String.from(raw));
+}
+
+func split_segments(path: str, decode: bool) -> Result[Vec[String], String] {
+    if !path.starts_with("/") { return Err(String.from("expected an absolute path")); }
+    if path == "/" { return Ok(Vec.new()); }
+    end = if path.ends_with("/") { len(path) - 1 } else { len(path) };
+    if end <= 1 { return Err(String.from("empty path segment")); }
+    mut segments = path.slice(1, end).split("/");
+    for i in 0..len(segments) {
+        if segments[i] == "" { return Err(String.from("empty path segment")); }
+        if decode {
+            value = decode_component(segments[i], false)?;
+            if value == "." || value == ".." { return Err(String.from("invalid path segment")); }
+            segments[i] = value;
+        }
+    }
+    return Ok(segments);
+}
+
+func capture(params: &mut Vec[Param], name: String, value: String) -> bool {
+    if name == "" { return false; }
+    for prior in params {
+        if prior.name == name { return false; }
+    }
+    params.push(Param { name: name, value: value });
+    return true;
+}
+
+func match_segments(pat: &Vec[String], actual: &Vec[String]) -> Option[Vec[Param]] {
     mut params: Vec[Param] = Vec.new();
     mut i = 0;
     while i < len(pat) {
-        p = pat[i].clone();
-        if p.starts_with("*") {
+        if pat[i].starts_with("*") {
+            if i + 1 != len(pat) { return None; }
             mut rest = String.new();
             for j in i..len(actual) {
                 if j > i { rest.push("/"); }
-                rest.push(actual[j].clone());
+                rest.push(actual[j]);
             }
-            params.push(Param { name: p.slice(1, len(p)), value: rest });
+            if !capture(&mut params, pat[i].slice(1, len(pat[i])), rest) { return None; }
             return Some(params);
         }
         if i >= len(actual) {
             return None;
         }
-        if p.starts_with(":") {
-            params.push(Param { name: p.slice(1, len(p)), value: actual[i].clone() });
-        } else if p != actual[i] {
+        if pat[i].starts_with(":") {
+            if !capture(&mut params, pat[i].slice(1, len(pat[i])), actual[i].clone()) { return None; }
+        } else if pat[i] != actual[i] {
             return None;
         }
         i += 1;
@@ -122,26 +172,38 @@ pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
     return Some(params);
 }
 
-pub func parse_query(query: str) -> Vec[Param] {
+// Paths are split before decoding, so a percent-encoded separator cannot change routing.
+pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
+    if let Ok(pat) = split_segments(pattern, false) {
+        if let Ok(actual) = split_segments(path, true) {
+            return match_segments(&pat, &actual);
+        }
+    }
+    return None;
+}
+
+pub func parse_query(query: str) -> Result[Vec[Param], String] {
     mut out: Vec[Param] = Vec.new();
-    if query == "" { return out; }
+    if query == "" { return Ok(out); }
     for pair in query.split("&") {
         if pair == "" { continue; }
         match pair.find("=") {
             Some(idx) => {
-                out.push(Param { name: pair.slice(0, idx), value: pair.slice(idx + 1, len(pair)) });
+                name = decode_component(pair.slice(0, idx), true)?;
+                value = decode_component(pair.slice(idx + 1, len(pair)), true)?;
+                out.push(Param { name: name, value: value });
             }
             None => {
-                out.push(Param { name: pair.clone(), value: String.new() });
+                out.push(Param { name: decode_component(pair, true)?, value: String.new() });
             }
         }
     }
-    return out;
+    return Ok(out);
 }
 
-pub func make_ctx(req: http.Request, params: Vec[Param]) -> Ctx {
-    qp = parse_query(&req.query);
-    return Ctx { req: req, params: params, query_params: qp };
+pub func make_ctx(req: http.Request, params: Vec[Param]) -> Result[Ctx, String] {
+    qp = parse_query(&req.query)?;
+    return Ok(Ctx { req: req, params: params, query_params: qp });
 }
 
 pub func apply_default_headers(res: &mut Res, method: str, server_name: str) {

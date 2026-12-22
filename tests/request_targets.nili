@@ -1,0 +1,48 @@
+import src.akis;
+import std.http;
+
+func test_routes_decode_once() {
+    root = akis.match_route("/", "/").unwrap();
+    if len(root) != 0 { panic("root captured a segment"); }
+    items = akis.match_route("/items/:name", "/it%65ms/%C3%BC+tag/").unwrap();
+    if len(items) != 1 || items[0].name != "name" || items[0].value != "ü+tag" {
+        panic("wrong decoded path capture");
+    }
+    tail = akis.match_route("/files/*tail", "/files/a%20b/%252f").unwrap();
+    if len(tail) != 1 || tail[0].value != "a b/%2f" { panic("wildcard decoded twice"); }
+    empty = akis.match_route("/files/*tail", "/files").unwrap();
+    if empty[0].value != "" { panic("empty wildcard was not captured"); }
+}
+
+func test_routes_reject_ambiguous_paths() {
+    for path in ["items/x", "/items//x", "/items/x//", "/items/%", "/items/%a", "/items/%FF",
+                 "/items/%2Fx", "/items/x%5cY", "/items/%00", "/items/.", "/items/%2e%2e"] {
+        if let Some(_) = akis.match_route("/items/*tail", path) {
+            panic(f"invalid path matched: {path}");
+        }
+    }
+    for pattern in ["/*rest/suffix", "/:name/:name", "/:/b", "/a/*"] {
+        if let Some(_) = akis.match_route(pattern, "/a/b") {
+            panic(f"invalid pattern matched: {pattern}");
+        }
+    }
+}
+
+func test_query_decodes_pairs_and_preserves_order() {
+    pairs = akis.parse_query("q=one+two&q=%C3%A7%2B&%6B=%26%3D&flag").unwrap();
+    if len(pairs) != 4 || pairs[0].name != "q" || pairs[0].value != "one two" ||
+       pairs[1].name != "q" || pairs[1].value != "ç+" || pairs[2].name != "k" || pairs[2].value != "&=" ||
+       pairs[3].name != "flag" || pairs[3].value != "" {
+        panic("wrong decoded query pairs");
+    }
+    req = http.Request { method: String.from("GET"), path: String.from("/"), query: String.from("q=first&q=last"),
+                         version: String.from("HTTP/1.1"), headers: Vec.new(), body: Vec.new() };
+    ctx = akis.make_ctx(req, Vec.new()).unwrap();
+    if ctx.query("q").unwrap() != "first" { panic("query did not retain first match"); }
+}
+
+func test_query_rejects_bad_escapes() {
+    for query in ["q=%", "q=%a", "q=%zz", "%00=x", "q=%00", "q=%FF"] {
+        if let Ok(_) = akis.parse_query(query) { panic(f"invalid query accepted: {query}"); }
+    }
+}
