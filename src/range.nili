@@ -1,0 +1,84 @@
+// RFC 9110 HTTP Byte-Range parser and slicer for 206 Partial Content responses.
+
+pub enum RangeStatus {
+    Full,
+    Partial,
+    Unsatisfiable,
+}
+
+pub struct RangeSpec {
+    status: RangeStatus,
+    start: int,
+    end: int,
+}
+
+pub func parse_range(header: str, total_size: int) -> RangeSpec {
+    if total_size <= 0 {
+        return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 };
+    }
+    trimmed = header.trim();
+    if trimmed == "" || !trimmed.starts_with("bytes=") {
+        return RangeSpec { status: RangeStatus.Full, start: 0, end: total_size - 1 };
+    }
+    spec = trimmed.slice(6, len(trimmed)).split(",")[0].trim();
+    match spec.find("-") {
+        Some(dash) => {
+            left = spec.slice(0, dash).trim();
+            right = spec.slice(dash + 1, len(spec)).trim();
+            if left == "" && right == "" {
+                return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 };
+            }
+            if left == "" {
+                // Suffix range: bytes=-N
+                match parse_int(&right) {
+                    Some(suffix) => {
+                        if suffix <= 0 { return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 }; }
+                        start = max(0, total_size - suffix);
+                        return RangeSpec { status: RangeStatus.Partial, start: start, end: total_size - 1 };
+                    }
+                    None => { return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 }; }
+                }
+            }
+            match parse_int(&left) {
+                Some(start) => {
+                    if start < 0 || start >= total_size {
+                        return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 };
+                    }
+                    if right == "" {
+                        // Open-ended range: bytes=N-
+                        return RangeSpec { status: RangeStatus.Partial, start: start, end: total_size - 1 };
+                    }
+                    match parse_int(&right) {
+                        Some(end_raw) => {
+                            if end_raw < start {
+                                return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 };
+                            }
+                            end = min(total_size - 1, end_raw);
+                            return RangeSpec { status: RangeStatus.Partial, start: start, end: end };
+                        }
+                        None => { return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 }; }
+                    }
+                }
+                None => { return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 }; }
+            }
+        }
+        None => {
+            return RangeSpec { status: RangeStatus.Unsatisfiable, start: 0, end: 0 };
+        }
+    }
+}
+
+pub func content_range_header(start: int, end: int, total_size: int) -> String {
+    return f"bytes {start}-{end}/{total_size}";
+}
+
+pub func slice_range(data: &Vec[u8], start: int, end: int) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    lo = max(0, start);
+    hi = min(len(data) - 1, end);
+    if lo > hi { return out; }
+    for i in lo..(hi + 1) {
+        out.push(data[i]);
+    }
+    return out;
+}

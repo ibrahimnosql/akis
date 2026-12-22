@@ -2,6 +2,9 @@ import std.json;
 import src.jwt;
 import src.validate;
 import src.openapi;
+import src.cache;
+import src.csrf;
+import src.range;
 
 func test_jwt_base64url_roundtrip() {
     mut data: Vec[u8] = Vec.new();
@@ -87,4 +90,76 @@ func test_openapi_spec_and_html() {
     if !html.contains("List items") || !html.contains("/openapi.json") || !html.contains("m-delete") {
         panic(html);
     }
+}
+
+func test_ttl_cache() {
+    mut c = cache.new_cache(2);
+    c.set_at("k1", 200, "application/json", "{\"a\":1}", 1000, 5000);
+    c.set_at("k2", 200, "text/plain", "hello", 2000, 5000);
+    if c.size() != 2 { panic("expected size 2"); }
+
+    hit = c.get_at("k1", 5500).unwrap();
+    if hit.body != "{\"a\":1}" { panic(hit.body); }
+
+    // k1 expires at 6000
+    match c.get_at("k1", 6000) {
+        Some(_) => { panic("expired entry returned"); }
+        None => {}
+    }
+    c.prune_at(6500);
+    if c.size() != 1 { panic("expected 1 entry after prune"); }
+    c.invalidate("k2");
+    if c.size() != 0 { panic("expected 0 entries after invalidate"); }
+}
+
+func test_csrf_hmac_tokens() {
+    tok = csrf.generate_token("sess-abc", "csrf-secret", 1000);
+    if !csrf.verify_token(&tok, "sess-abc", "csrf-secret", 1100, 300) {
+        panic("valid CSRF token rejected");
+    }
+    if csrf.verify_token(&tok, "sess-other", "csrf-secret", 1100, 300) {
+        panic("wrong session accepted");
+    }
+    if csrf.verify_token(&tok, "sess-abc", "csrf-secret", 1400, 300) {
+        panic("expired CSRF token accepted");
+    }
+    if csrf.verify_token(&tok, "sess-abc", "wrong-secret", 1100, 300) {
+        panic("wrong secret accepted");
+    }
+}
+
+func test_http_byte_ranges() {
+    mut data: Vec[u8] = Vec.new();
+    for b in "0123456789".bytes() { data.push(b); }
+
+    r1 = range.parse_range("bytes=2-5", 10);
+    match r1.status {
+        range.RangeStatus.Partial => {
+            if r1.start != 2 || r1.end != 5 { panic("wrong 2-5 bounds"); }
+            sl = range.slice_range(&data, r1.start, r1.end);
+            if len(sl) != 4 || sl[0] != u8('2') || sl[3] != u8('5') { panic("wrong slice"); }
+        }
+        _ => { panic("expected Partial for 2-5"); }
+    }
+    r2 = range.parse_range("bytes=-3", 10);
+    match r2.status {
+        range.RangeStatus.Partial => {
+            if r2.start != 7 || r2.end != 9 { panic("wrong suffix bounds"); }
+        }
+        _ => { panic("expected Partial for -3"); }
+    }
+    r3 = range.parse_range("bytes=6-", 10);
+    match r3.status {
+        range.RangeStatus.Partial => {
+            if r3.start != 6 || r3.end != 9 { panic("wrong open bounds"); }
+        }
+        _ => { panic("expected Partial for 6-"); }
+    }
+    r4 = range.parse_range("bytes=99-120", 10);
+    match r4.status {
+        range.RangeStatus.Unsatisfiable => {}
+        _ => { panic("expected Unsatisfiable"); }
+    }
+    cr = range.content_range_header(2, 5, 10);
+    if cr != "bytes 2-5/10" { panic(cr); }
 }

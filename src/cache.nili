@@ -1,0 +1,104 @@
+// In-memory TTL response cache for Akis.
+import std.os;
+
+pub struct CacheEntry {
+    key: String,
+    status: int,
+    content_type: String,
+    body: String,
+    expires_at_ms: int,
+}
+
+pub struct TtlCache {
+    entries: Vec[CacheEntry],
+    max_entries: int,
+}
+
+pub func new_cache(max_entries: int) -> TtlCache {
+    return TtlCache {
+        entries: Vec.new(),
+        max_entries: max(1, max_entries),
+    };
+}
+
+impl TtlCache {
+    func prune_at(mut self, now_ms: int) {
+        mut i = len(self.entries);
+        while i > 0 {
+            i -= 1;
+            if self.entries[i].expires_at_ms <= now_ms {
+                self.entries.remove(i);
+            }
+        }
+    }
+
+    func prune(mut self) {
+        self.prune_at(os.now_ms());
+    }
+
+    func set_at(mut self, key: str, status: int, content_type: str, body: str, ttl_ms: int, now_ms: int) {
+        exp = now_ms + max(1, ttl_ms);
+        for i in 0..len(self.entries) {
+            if self.entries[i].key == key {
+                self.entries[i].status = status;
+                self.entries[i].content_type = String.from(content_type);
+                self.entries[i].body = String.from(body);
+                self.entries[i].expires_at_ms = exp;
+                return;
+            }
+        }
+        if len(self.entries) >= self.max_entries {
+            self.prune_at(now_ms);
+        }
+        if len(self.entries) >= self.max_entries && len(self.entries) > 0 {
+            self.entries.remove(0);
+        }
+        self.entries.push(CacheEntry {
+            key: String.from(key),
+            status: status,
+            content_type: String.from(content_type),
+            body: String.from(body),
+            expires_at_ms: exp,
+        });
+    }
+
+    func set(mut self, key: str, status: int, content_type: str, body: str, ttl_ms: int) {
+        self.set_at(key, status, content_type, body, ttl_ms, os.now_ms());
+    }
+
+    func get_at(&self, key: str, now_ms: int) -> Option[CacheEntry] {
+        for e in self.entries {
+            if e.key == key {
+                if e.expires_at_ms > now_ms {
+                    return Some(CacheEntry {
+                        key: e.key.clone(),
+                        status: e.status,
+                        content_type: e.content_type.clone(),
+                        body: e.body.clone(),
+                        expires_at_ms: e.expires_at_ms,
+                    });
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+
+    func get(&self, key: str) -> Option[CacheEntry] {
+        return self.get_at(key, os.now_ms());
+    }
+
+    func invalidate(mut self, key: str) {
+        mut i = len(self.entries);
+        while i > 0 {
+            i -= 1;
+            if self.entries[i].key == key {
+                self.entries.remove(i);
+            }
+        }
+    }
+
+    func size(&self) -> int {
+        return len(self.entries);
+    }
+}

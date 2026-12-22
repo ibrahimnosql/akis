@@ -1,0 +1,29 @@
+// Stateless HMAC-SHA256 CSRF token protection for Akis forms & APIs.
+import src.session;
+
+pub func generate_token(session_id: str, secret: str, now_sec: int) -> String {
+    msg = f"{session_id}:{now_sec}";
+    sig = session.hmac_sha256_hex(secret, &msg);
+    return f"{now_sec}.{sig}";
+}
+
+pub func verify_token(token: str, session_id: str, secret: str, now_sec: int, max_age_sec: int) -> bool {
+    match token.find(".") {
+        Some(dot) => {
+            if dot <= 0 || dot + 1 >= len(token) { return false; }
+            ts_str = token.slice(0, dot);
+            provided_sig = token.slice(dot + 1, len(token));
+            match parse_int(&ts_str) {
+                Some(ts) => {
+                    if now_sec < ts { return false; }
+                    if max_age_sec > 0 && (now_sec - ts) > max_age_sec { return false; }
+                    msg = f"{session_id}:{ts}";
+                    expected_sig = session.hmac_sha256_hex(secret, &msg);
+                    return session.constant_time_eq(&provided_sig, &expected_sig);
+                }
+                None => { return false; }
+            }
+        }
+        None => { return false; }
+    }
+}

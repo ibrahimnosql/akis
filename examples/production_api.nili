@@ -1,0 +1,170 @@
+// Akis Production API Starter:
+// Combines Akis core with HS256 JWT auth, declarative JSON schema validation (422),
+// OpenAPI 3.1 spec (/openapi.json), dark-mode docs UI (/docs), and HTTP Range (206).
+import std.json;
+import std.os;
+import src.akis;
+import src.jwt;
+import src.validate;
+import src.openapi;
+import src.range;
+
+func jwt_secret() -> str {
+    return "akis-production-starter-jwt-secret-2026";
+}
+
+func build_openapi() -> openapi.OpenApiDoc {
+    mut doc = openapi.new_doc(
+        "Akis Production API",
+        "1.0.0",
+        "Native Nili REST service with HS256 JWT auth, schema validation, and HTTP Byte-Range streaming.",
+        "http://127.0.0.1:8080",
+    );
+    doc.add_route("GET", "/health", "Service health check", "system", 200);
+    doc.add_route("POST", "/auth/login", "Issue HS256 JWT access token", "auth", 200);
+    doc.add_route("GET", "/api/me", "Inspect authenticated JWT claims", "auth", 200);
+    doc.add_route("POST", "/api/users", "Validate and register a user (422 on invalid schema)", "users", 201);
+    doc.add_route("GET", "/download", "Download sample artifact with Range: bytes=... (206)", "files", 206);
+    doc.add_route("GET", "/openapi.json", "OpenAPI 3.1 JSON specification", "docs", 200);
+    return doc;
+}
+
+func health(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(200, "OK", "{\"status\":\"ok\",\"service\":\"akis-production-api\"}");
+}
+
+func openapi_spec(ctx: &akis.Ctx) -> akis.Res {
+    doc = build_openapi();
+    return akis.json_res(200, "OK", doc.to_json());
+}
+
+func docs_page(ctx: &akis.Ctx) -> akis.Res {
+    doc = build_openapi();
+    return akis.html(200, doc.docs_html("/openapi.json"));
+}
+
+func auth_login(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.json() {
+        Ok(body) => {
+            mut v = validate.new_validator();
+            user = v.require_str(&body, "username");
+            v.min_len(&body, "username", 3);
+            v.require_email(&body, "email");
+            if !v.is_valid() {
+                return akis.json_res(422, "Unprocessable Entity", v.to_json_error());
+            }
+            email = json.text_at(&body, "email").unwrap_or(String.new());
+            exp = (os.now_ms() / 1000) + 3600;
+            payload = f"{{\"sub\":{json.quote(&user)},\"email\":{json.quote(&email)},\"role\":\"member\",\"exp\":{exp}}}";
+            match jwt.sign_hs256(&payload, jwt_secret()) {
+                Ok(token) => {
+                    return akis.json_res(200, "OK", f"{{\"token\":{json.quote(&token)},\"token_type\":\"Bearer\",\"expires_in\":3600}}");
+                }
+                Err(err) => { return akis.bad_request(&err); }
+            }
+        }
+        Err(_) => { return akis.bad_request("invalid JSON body"); }
+    }
+}
+
+func api_me(ctx: &akis.Ctx) -> akis.Res {
+    match akis.bearer_token(ctx) {
+        Some(token) => {
+            now_sec = os.now_ms() / 1000;
+            match jwt.verify_hs256(&token, jwt_secret(), now_sec) {
+                Ok(claims) => {
+                    sub = json.text_at(&claims, "sub").unwrap_or(String.new());
+                    role = json.text_at(&claims, "role").unwrap_or(String.new());
+                    return akis.json_res(200, "OK", f"{{\"sub\":{json.quote(&sub)},\"role\":{json.quote(&role)}}}");
+                }
+                Err(err) => { return akis.unauthorized(&err); }
+            }
+        }
+        None => { return akis.unauthorized("missing Bearer token"); }
+    }
+}
+
+func create_user(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.json() {
+        Ok(body) => {
+            mut roles: Vec[String] = Vec.new();
+            roles.push(String.from("admin"));
+            roles.push(String.from("member"));
+            roles.push(String.from("viewer"));
+
+            mut v = validate.new_validator();
+            name = v.require_str(&body, "name");
+            v.min_len(&body, "name", 2);
+            v.max_len(&body, "name", 64);
+            v.require_email(&body, "email");
+            v.require_int_range(&body, "age", 13, 120);
+            v.require_one_of(&body, "role", &roles);
+            if !v.is_valid() {
+                return akis.json_res(422, "Unprocessable Entity", v.to_json_error());
+            }
+            email = json.text_at(&body, "email").unwrap_or(String.new());
+            role = json.text_at(&body, "role").unwrap_or(String.new());
+            age = json.int_at(&body, "age").unwrap_or(0);
+            return akis.json_res(201, "Created", f"{{\"name\":{json.quote(&name)},\"email\":{json.quote(&email)},\"age\":{age},\"role\":{json.quote(&role)}}}");
+        }
+        Err(_) => { return akis.bad_request("invalid JSON body"); }
+    }
+}
+
+func download_artifact(ctx: &akis.Ctx) -> akis.Res {
+    content = "0123456789abcdefghijklmnopqrstuvwxyz-akis-range-demo\n";
+    mut data: Vec[u8] = Vec.new();
+    for b in content.bytes() { data.push(b); }
+    total = len(data);
+
+    rng_hdr = ctx.header("Range").unwrap_or(String.new());
+    spec = range.parse_range(&rng_hdr, total);
+    match spec.status {
+        range.RangeStatus.Full => {
+            mut res = akis.text(200, "OK", content);
+            res.set_header("Accept-Ranges", "bytes");
+            return res;
+        }
+        range.RangeStatus.Partial => {
+            chunk = range.slice_range(&data, spec.start, spec.end);
+            mut res = akis.Res {
+                status: 206,
+                reason: String.from("Partial Content"),
+                headers: Vec.new(),
+                body: chunk,
+            };
+            res.set_header("Content-Type", "application/octet-stream");
+            res.set_header("Accept-Ranges", "bytes");
+            res.set_header("Content-Range", range.content_range_header(spec.start, spec.end, total));
+            return res;
+        }
+        range.RangeStatus.Unsatisfiable => {
+            mut res = akis.text(416, "Range Not Satisfiable", "range not satisfiable");
+            res.set_header("Content-Range", f"bytes */{total}");
+            return res;
+        }
+    }
+}
+
+func main() {
+    mut port_file = String.new();
+    mut max_requests = 0;
+    if arg_count() > 1 { port_file = arg(1); }
+    if arg_count() > 2 {
+        if let Some(n) = parse_int(arg(2)) { max_requests = n; }
+    }
+
+    mut app = akis.new();
+    app.after(akis.mw_security_headers);
+    app.after(akis.mw_request_id);
+
+    app.get("/health", health);
+    app.get("/openapi.json", openapi_spec);
+    app.get("/docs", docs_page);
+    app.post("/auth/login", auth_login);
+    app.get("/api/me", api_me);
+    app.post("/api/users", create_user);
+    app.get("/download", download_artifact);
+
+    app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+}
