@@ -8,6 +8,9 @@ import src.jwt;
 import src.validate;
 import src.openapi;
 import src.range;
+import src.metrics;
+
+mut api_metrics = metrics.new_metrics();
 
 func jwt_secret() -> str {
     return "akis-production-starter-jwt-secret-2026";
@@ -25,6 +28,7 @@ func build_openapi() -> openapi.OpenApiDoc {
     doc.add_route("GET", "/api/me", "Inspect authenticated JWT claims", "auth", 200);
     doc.add_route("POST", "/api/users", "Validate and register a user (422 on invalid schema)", "users", 201);
     doc.add_route("GET", "/download", "Download sample artifact with Range: bytes=... (206)", "files", 206);
+    doc.add_route("GET", "/metrics", "Prometheus exposition metrics", "system", 200);
     doc.add_route("GET", "/openapi.json", "OpenAPI 3.1 JSON specification", "docs", 200);
     return doc;
 }
@@ -146,6 +150,14 @@ func download_artifact(ctx: &akis.Ctx) -> akis.Res {
     }
 }
 
+func record_metrics(ctx: &akis.Ctx, res: &mut akis.Res) {
+    api_metrics.record(ctx.method(), ctx.path(), res.status, 0);
+}
+
+func metrics_page(ctx: &akis.Ctx) -> akis.Res {
+    return akis.text(200, "OK", api_metrics.to_prometheus());
+}
+
 func main() {
     mut port_file = String.new();
     mut max_requests = 0;
@@ -157,8 +169,11 @@ func main() {
     mut app = akis.new();
     app.after(akis.mw_security_headers);
     app.after(akis.mw_request_id);
+    app.after(akis.mw_gzip);
+    app.after(record_metrics);
 
     app.get("/health", health);
+    app.get("/metrics", metrics_page);
     app.get("/openapi.json", openapi_spec);
     app.get("/docs", docs_page);
     app.post("/auth/login", auth_login);

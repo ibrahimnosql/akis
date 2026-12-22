@@ -12,6 +12,7 @@ import src.middleware;
 import src.template;
 import src.session;
 import src.shutdown;
+import src.compress;
 
 pub struct FormPart {
     name: String,
@@ -544,6 +545,22 @@ pub func mw_etag(ctx: &Ctx, res: &mut Res) {
 
 pub func mw_logger(ctx: &Ctx, res: &mut Res) {
     middleware.log_request(&ctx.req.method, &ctx.req.path, res.status, 0);
+}
+
+pub func mw_gzip(ctx: &Ctx, res: &mut Res) {
+    if res.status != 200 || ctx.req.method != "GET" || len(res.body) < 128 { return; }
+    for h in res.headers {
+        if ascii_equal(&h.name, "content-encoding") { return; }
+    }
+    if let Some(ae) = ctx.header("Accept-Encoding") {
+        if !compress.accepts_gzip(&ae) { return; }
+        gz = compress.gzip_compress(&res.body);
+        if len(gz) < len(res.body) {
+            res.body = gz;
+            res.set_header("Content-Encoding", "gzip");
+            res.set_header("Vary", "Accept-Encoding");
+        }
+    }
 }
 
 // Built-in after-middlewares.

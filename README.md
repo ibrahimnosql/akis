@@ -58,7 +58,7 @@ For single-process apps with shared state, use `app.listen("127.0.0.1", u16(8080
 | **Auth & Validation** | `src/jwt.nili`, `src/validate.nili` | RFC 7519 **HS256 JWT** (`exp`/`nbf` checks) and declarative JSON schema validator (`422` details) |
 | **OpenAPI 3.1** | `src/openapi.nili` | Native OpenAPI 3.1 JSON spec generator and dark-mode interactive API explorer HTML |
 | **Cache & Range** | `src/cache.nili`, `src/range.nili` | In-memory TTL response cache and RFC 9110 byte-range slicer (`206 Partial Content`, `416`) |
-| **Gzip & Metrics** | `src/compress.nili`, `src/metrics.nili` | Pure-Nili RFC 1952 **gzip** compressor (CRC-32 + fixed-Huffman LZ77 Deflate) and **Prometheus** / JSON HTTP metrics |
+| **Gzip & Metrics** | `src/compress.nili`, `src/metrics.nili` | Pure-Nili RFC 1952 **gzip** middleware (`akis.mw_gzip`) and **Prometheus** / JSON HTTP metrics |
 | **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming, SSE, and WebSocket on HTTP and HTTPS listeners |
 | **Worker Pool & Shutdown** | `src/workers.nili`, `src/shutdown.nili` | Safe multi-threaded `std.thread.each` server and graceful Linux signal drain |
 | **Static Files** | `src/static_files.nili` | Linux `openat2`-confined binary serving without symlink traversal (up to 8 MiB, Linux 5.6+) |
@@ -81,7 +81,8 @@ Measured on Linux x86-64 loopback (`-O3`, HTTP/1.1 Keep-Alive via `make bench`):
 ```sh
 make test      # unit tests + Linux integrations, including HTTPS streaming and WSS
 make bench     # multi-worker Keep-Alive throughput & latency benchmark
-make examples  # build the examples with -O3 into build/
+make examples           # build the examples with -O3 into build/
+make new DIR=my-app     # scaffold a new Akis project via scripts/akis-new.sh
 ```
 
 Use a Nili compiler that provides `std.http.Stream` and its WebSocket methods.
