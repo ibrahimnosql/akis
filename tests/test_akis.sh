@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
-nili=${1:-/home/ibrahim/opensource/nili/build/nili}
+nili=${1:-${NILI:-nili}}
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-cp -r "$root/src" "$tmp/src"
-cp "$root/examples/rest_api.nili" "$tmp/rest_api.nili"
+cp -R "$root/src" "$tmp/src"
+cp "$root/tests/request_targets.nili" "$tmp/request_targets.nili"
+"$nili" test "$tmp/request_targets.nili"
 mkdir -p "$tmp/public"
 printf '<h1>Hello from Akis static</h1>\n' > "$tmp/public/index.html"
 
@@ -55,7 +56,7 @@ func main() {
     r6 = http.get(f"{base}/admin/secret", &empty_h).unwrap();
     if r6.status != 401 { panic(f"expected 401 without key, got {r6.status}"); }
     mut ah: Vec[String] = Vec.new();
-    ah.push(String.from("X-API-Key: secret123"));
+    ah.push(String.from("X-API-Key: local-demo-key"));
     r7 = http.get(f"{base}/admin/secret", &ah).unwrap();
     if r7.status != 200 || !r7.body.contains("granted") { panic(f"admin failed: {r7.status} {r7.body}"); }
 
@@ -63,7 +64,7 @@ func main() {
     r8 = http.get(f"{base}/static/index.html", &empty_h).unwrap();
     if r8.status != 200 || !r8.body.contains("Hello from Akis static") { panic(f"static failed: {r8.status} {r8.body}"); }
     r9 = http.get(f"{base}/static/../secret", &empty_h).unwrap();
-    if r9.status != 403 { panic(f"expected 403 for traversal, got {r9.status}"); }
+    if r9.status != 400 { panic(f"expected 400 for an invalid target, got {r9.status}"); }
 
     // 8. Custom 404 handler
     r10 = http.get(f"{base}/missing", &empty_h).unwrap();
@@ -91,17 +92,19 @@ func main() {
 }
 EOF
 
-"$nili" build "$tmp/rest_api.nili" -o "$tmp/server"
 "$nili" build "$tmp/client.nili" -o "$tmp/client"
 
-"$tmp/server" "$tmp/port" 12 "$tmp/public" &
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 40s sh "$root/examples/run.sh" "$tmp/port" 23 "$tmp/public" &
 spid=$!
 trap 'kill "$spid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    test -s "$tmp/port" && break
+tries=0
+while [ ! -s "$tmp/port" ] && [ "$tries" -lt 100 ]; do
     sleep 0.05
+    tries=$((tries + 1))
 done
+test -s "$tmp/port" || { echo 'Akis did not publish a listening port' >&2; exit 1; }
 port=$(cat "$tmp/port")
 timeout -k 1s 15s "$tmp/client" "$port"
+python3 "$root/tests/http_pipeline.py" "$port"
 wait "$spid"

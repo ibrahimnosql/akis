@@ -15,6 +15,7 @@ pub struct Ctx {
     req: http.Request,
     params: Vec[Param],
     query_params: Vec[Param],
+    private segments: Vec[String],
 }
 
 func hex_val(b: u8) -> int {
@@ -24,59 +25,74 @@ func hex_val(b: u8) -> int {
     return -1;
 }
 
-pub func url_decode(raw: str) -> String {
+func decode_component(raw: str, form: bool) -> Result[String, String] {
     bytes = raw.bytes();
-    n = len(bytes);
-    mut out: Vec[u8] = Vec.new();
-    mut i = 0;
-    while i < n {
-        b = bytes[i];
-        if b == u8('+') {
-            out.push(u8(' '));
-            i += 1;
-        } else if b == u8('%') && i + 2 < n {
-            hi = hex_val(bytes[i + 1]);
-            lo = hex_val(bytes[i + 2]);
-            if hi >= 0 && lo >= 0 {
-                out.push(u8((hi << 4) | lo));
-                i += 3;
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        } else {
-            out.push(b);
-            i += 1;
+    mut decoded: Vec[u8] = Vec.new();
+    mut changed = false;
+    mut at = 0;
+    while at < len(bytes) {
+        start = at;
+        mut byte = bytes[at];
+        at += 1;
+        if byte == u8('%') {
+            if at + 1 >= len(bytes) { return Err(String.from("incomplete percent escape")); }
+            high = hex_val(bytes[at]);
+            low = hex_val(bytes[at + 1]);
+            if high < 0 || low < 0 { return Err(String.from("invalid percent escape")); }
+            byte = u8(high * 16 + low);
+            at += 2;
+        } else if form && byte == u8('+') {
+            byte = u8(' ');
         }
-    }
-    match text.from_bytes(&out) {
-        Ok(s) => { return s; }
-        Err(_) => {
-            mut fallback = String.new();
-            for c in out { fallback.push_char(char(c)); }
-            return fallback;
+        if byte < 32 || byte == 127 || (!form && (byte == u8('/') || byte == u8('\\'))) {
+            return Err(String.from("invalid character in request target"));
         }
+        if !changed && (at - start > 1 || byte != bytes[start]) {
+            for i in 0..start { decoded.push(bytes[i]); }
+            changed = true;
+        }
+        if changed { decoded.push(byte); }
     }
+    if changed { return text.from_bytes(&decoded); }
+    return Ok(String.from(raw));
 }
 
-pub func parse_query(query: str) -> Vec[Param] {
+pub func url_decode(raw: str) -> Result[String, String] {
+    return decode_component(raw, true);
+}
+
+pub func parse_query(query: str) -> Result[Vec[Param], String] {
     mut out: Vec[Param] = Vec.new();
-    if query == "" { return out; }
+    if query == "" { return Ok(out); }
     for pair in query.split("&") {
         if pair == "" { continue; }
         match pair.find("=") {
             Some(idx) => {
-                out.push(Param {
-                    name: url_decode(pair.slice(0, idx)),
-                    value: url_decode(pair.slice(idx + 1, len(pair))),
-                });
+                name = url_decode(pair.slice(0, idx))?;
+                value = url_decode(pair.slice(idx + 1, len(pair)))?;
+                out.push(Param { name: name, value: value });
             }
             None => {
-                out.push(Param { name: url_decode(pair.clone()), value: String.new() });
+                out.push(Param { name: url_decode(pair)?, value: String.new() });
             }
         }
     }
-    return out;
+    return Ok(out);
+}
+
+func lower_byte(byte: u8) -> u8 {
+    if byte >= u8('A') && byte <= u8('Z') { return byte + 32; }
+    return byte;
+}
+
+func ascii_equal(a: str, b: str) -> bool {
+    one = a.bytes();
+    two = b.bytes();
+    if len(one) != len(two) { return false; }
+    for i in 0..len(one) {
+        if lower_byte(one[i]) != lower_byte(two[i]) { return false; }
+    }
+    return true;
 }
 
 func parse_cookies(header_val: str) -> Vec[Param] {
@@ -137,13 +153,17 @@ impl Ctx {
     }
 
     func form(&self, name: str) -> Option[String] {
-        match self.req.body_string() {
-            Ok(body) => {
-                for pair in parse_query(&body) {
-                    if pair.name == name { return Some(pair.value.clone()); }
+        if let Some(content_type) = self.header("Content-Type") {
+            media = content_type.split(";")[0].trim();
+            if ascii_equal(media, "application/x-www-form-urlencoded") {
+                if let Ok(body) = self.req.body_string() {
+                    if let Ok(fields) = parse_query(body) {
+                        for field in fields {
+                            if field.name == name { return Some(field.value.clone()); }
+                        }
+                    }
                 }
             }
-            Err(_) => {}
         }
         return None;
     }
@@ -220,15 +240,15 @@ pub func not_found() -> Res {
 }
 
 pub func bad_request(message: str) -> Res {
-    return json_res(400, "Bad Request", f"{{\"error\":\"{message}\"}}");
+    return json_res(400, "Bad Request", f"{{\"error\":{json.quote(message)}}}");
 }
 
 pub func unauthorized(message: str) -> Res {
-    return json_res(401, "Unauthorized", f"{{\"error\":\"{message}\"}}");
+    return json_res(401, "Unauthorized", f"{{\"error\":{json.quote(message)}}}");
 }
 
 pub func forbidden(message: str) -> Res {
-    return json_res(403, "Forbidden", f"{{\"error\":\"{message}\"}}");
+    return json_res(403, "Forbidden", f"{{\"error\":{json.quote(message)}}}");
 }
 
 // Built-in after-middlewares.
@@ -253,49 +273,71 @@ func default_not_found(ctx: &Ctx) -> Res {
     return not_found();
 }
 
-func split_segments(path: str) -> Vec[String] {
-    mut out: Vec[String] = Vec.new();
-    mut trimmed = String.from(path);
-    if trimmed.starts_with("/") { trimmed = trimmed.slice(1, len(trimmed)); }
-    if trimmed.ends_with("/") && len(trimmed) > 0 { trimmed = trimmed.slice(0, len(trimmed) - 1); }
-    if trimmed == "" { return out; }
-    for part in trimmed.split("/") {
-        if part != "" { out.push(part.clone()); }
+func split_segments(path: str, decode: bool) -> Result[Vec[String], String] {
+    if !path.starts_with("/") { return Err(String.from("expected an absolute path")); }
+    if path == "/" { return Ok(Vec.new()); }
+    end = if path.ends_with("/") { len(path) - 1 } else { len(path) };
+    if end <= 1 { return Err(String.from("empty path segment")); }
+    mut segments = path.slice(1, end).split("/");
+    for i in 0..len(segments) {
+        if segments[i] == "" { return Err(String.from("empty path segment")); }
+        if decode {
+            value = decode_component(segments[i], false)?;
+            if value == "." || value == ".." { return Err(String.from("invalid path segment")); }
+            segments[i] = value;
+        }
+    }
+    return Ok(segments);
+}
+
+func capture(params: &mut Vec[Param], name: String, value: String) -> bool {
+    if name == "" { return false; }
+    for prior in params {
+        if prior.name == name { return false; }
+    }
+    params.push(Param { name: name, value: value });
+    return true;
+}
+
+func join_segments(parts: &Vec[String], start: int) -> String {
+    mut out = String.new();
+    for i in start..len(parts) {
+        if i > start { out.push("/"); }
+        out.push(parts[i]);
     }
     return out;
 }
 
-// Match static segments, :param captures, and *rest wildcards.
-pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
-    pat = split_segments(pattern);
-    actual = split_segments(path);
-    mut params: Vec[Param] = Vec.new();
-    mut i = 0;
-    while i < len(pat) {
-        p = pat[i].clone();
-        if p.starts_with("*") {
-            mut rest = String.new();
-            for j in i..len(actual) {
-                if j > i { rest.push("/"); }
-                rest.push(actual[j].clone());
-            }
-            params.push(Param { name: p.slice(1, len(p)), value: rest });
-            return Some(params);
-        }
-        if i >= len(actual) {
-            return None;
-        }
-        if p.starts_with(":") {
-            params.push(Param { name: p.slice(1, len(p)), value: actual[i].clone() });
-        } else if p != actual[i] {
-            return None;
-        }
-        i += 1;
-    }
-    if len(actual) != len(pat) {
+func match_segments(pattern: str, actual: &Vec[String]) -> Option[Vec[Param]] {
+    mut pat: Vec[String] = Vec.new();
+    if let Ok(parts) = split_segments(pattern, false) {
+        pat = parts;
+    } else {
         return None;
     }
+    mut params: Vec[Param] = Vec.new();
+    for i in 0..len(pat) {
+        if pat[i].starts_with("*") {
+            if i + 1 != len(pat) { return None; }
+            if !capture(&mut params, pat[i].slice(1, len(pat[i])), join_segments(actual, i)) { return None; }
+            return Some(params);
+        }
+        if i >= len(actual) { return None; }
+        if pat[i].starts_with(":") {
+            if !capture(&mut params, pat[i].slice(1, len(pat[i])), actual[i].clone()) { return None; }
+        } else if pat[i] != actual[i] {
+            return None;
+        }
+    }
+    if len(actual) != len(pat) { return None; }
     return Some(params);
+}
+
+pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
+    if let Ok(segments) = split_segments(path, true) {
+        return match_segments(pattern, &segments);
+    }
+    return None;
 }
 
 func mime_type(path: str) -> str {
@@ -316,12 +358,19 @@ struct Route {
 
 struct StreamRoute {
     pattern: String,
-    handler: func(&net.TcpStream, &Ctx),
+    handler: func(&net.TcpStream, &Ctx) -> Result[int, String],
 }
 
-struct WsRoute {
-    pattern: String,
-    handler: func(&net.TcpStream, &Ctx),
+enum Action {
+    Response(func(&Ctx) -> Res),
+    Stream(func(&net.TcpStream, &Ctx) -> Result[int, String]),
+    WebSocket(func(&net.TcpStream, &Ctx) -> Result[int, String]),
+    Fallback,
+}
+
+struct Selection {
+    action: Action,
+    params: Vec[Param],
 }
 
 struct StaticMount {
@@ -332,7 +381,7 @@ struct StaticMount {
 pub struct App {
     routes: Vec[Route],
     streams: Vec[StreamRoute],
-    websockets: Vec[WsRoute],
+    websockets: Vec[StreamRoute],
     statics: Vec[StaticMount],
     befores: Vec[func(&Ctx) -> Option[Res]],
     afters: Vec[func(&Ctx, &mut Res)],
@@ -355,26 +404,26 @@ pub func new() -> App {
     };
 }
 
-pub func make_ctx(req: http.Request, params: Vec[Param]) -> Ctx {
-    qp = parse_query(&req.query);
-    return Ctx { req: req, params: params, query_params: qp };
+pub func make_ctx(req: http.Request, params: Vec[Param]) -> Result[Ctx, String] {
+    mut request = req;
+    segments = split_segments(request.path, true)?;
+    query = parse_query(request.query)?;
+    if request.path.contains("%") || (len(request.path) > 1 && request.path.ends_with("/")) {
+        request.path = f"/{join_segments(&segments, 0)}";
+    }
+    return Ok(Ctx { req: request, params: params, query_params: query, segments: segments });
 }
 
-func clone_req(req: &http.Request) -> http.Request {
-    mut headers: Vec[http.Header] = Vec.new();
-    for h in req.headers {
-        headers.push(http.Header { name: h.name.clone(), value: h.value.clone() });
+func websocket_requested(ctx: &Ctx) -> bool {
+    upgrade = ctx.header("Upgrade").unwrap_or(String.new());
+    if !ascii_equal(upgrade.trim(), "websocket") { return false; }
+    key = ctx.header("Sec-WebSocket-Key").unwrap_or(String.new());
+    if key == "" || ctx.header("Sec-WebSocket-Version").unwrap_or(String.new()) != "13" { return false; }
+    connection = ctx.header("Connection").unwrap_or(String.new());
+    for token in connection.split(",") {
+        if ascii_equal(token.trim(), "upgrade") { return true; }
     }
-    mut body: Vec[u8] = Vec.new();
-    for b in req.body { body.push(b); }
-    return http.Request {
-        method: req.method.clone(),
-        path: req.path.clone(),
-        query: req.query.clone(),
-        version: req.version.clone(),
-        headers: headers,
-        body: body,
-    };
+    return false;
 }
 
 impl App {
@@ -389,12 +438,12 @@ impl App {
     func delete(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("DELETE", pattern, handler); }
     func options(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("OPTIONS", pattern, handler); }
 
-    func stream(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx)) {
+    func stream(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
         self.streams.push(StreamRoute { pattern: String.from(pattern), handler: handler });
     }
 
-    func ws(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx)) {
-        self.websockets.push(WsRoute { pattern: String.from(pattern), handler: handler });
+    func ws(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
+        self.websockets.push(StreamRoute { pattern: String.from(pattern), handler: handler });
     }
 
     func static_dir(mut self, prefix: str, fs_dir: str) {
@@ -439,48 +488,71 @@ impl App {
         return None;
     }
 
-    func dispatch(&self, req: &http.Request) -> Res {
-        base_ctx = make_ctx(clone_req(req), Vec.new());
+    func select(&self, ctx: &Ctx) -> Selection {
+        if ctx.req.method == "GET" {
+            for route in self.streams {
+                if let Some(params) = match_segments(route.pattern, &ctx.segments) {
+                    return Selection { action: Action.Stream(route.handler), params: params };
+                }
+            }
+            for route in self.websockets {
+                if let Some(params) = match_segments(route.pattern, &ctx.segments) {
+                    return Selection { action: Action.WebSocket(route.handler), params: params };
+                }
+            }
+        }
+        for route in self.routes {
+            if route.method == ctx.req.method {
+                if let Some(params) = match_segments(route.pattern, &ctx.segments) {
+                    return Selection { action: Action.Response(route.handler), params: params };
+                }
+            }
+        }
+        return Selection { action: Action.Fallback, params: Vec.new() };
+    }
+
+    func write(&self, conn: &net.TcpStream, ctx: &Ctx, res: Res) -> Result[int, String] {
+        mut response = res;
+        for mw in self.afters { mw(ctx, &mut response); }
+        return http.write_response(conn, response.status, response.reason, &response.headers, &response.body, self.write_timeout_ms);
+    }
+
+    func dispatch(&self, conn: &net.TcpStream, context: Ctx) -> Result[int, String] {
+        mut ctx = context;
+        selected = self.select(&ctx);
+        action = selected.action;
+        ctx.params = selected.params;
+
         for mw in self.befores {
-            match mw(&base_ctx) {
-                Some(early) => {
-                    mut out = early;
-                    for amw in self.afters { amw(&base_ctx, &mut out); }
-                    return out;
-                }
-                None => {}
-            }
+            if let Some(early) = mw(&ctx) { return self.write(conn, &ctx, early); }
         }
-
-        for r in self.routes {
-            if r.method == req.method {
-                match match_route(&r.pattern, &req.path) {
-                    Some(params) => {
-                        ctx = make_ctx(clone_req(req), params);
-                        mut out = r.handler(&ctx);
-                        for amw in self.afters { amw(&ctx, &mut out); }
-                        return out;
+        match action {
+            Action.Response(handler) => { return self.write(conn, &ctx, handler(&ctx)); }
+            Action.Stream(handler) => { return handler(conn, &ctx); }
+            Action.WebSocket(handler) => {
+                if !websocket_requested(&ctx) {
+                    return self.write(conn, &ctx, bad_request("invalid WebSocket upgrade"));
+                }
+                http.ws_upgrade(conn, &ctx.req, self.write_timeout_ms)?;
+                return handler(conn, &ctx);
+            }
+            Action.Fallback => {
+                if ctx.req.method == "GET" {
+                    if let Some(res) = self.serve_static(ctx.req.path) {
+                        return self.write(conn, &ctx, res);
                     }
-                    None => {}
                 }
+                return self.write(conn, &ctx, self.not_found_handler(&ctx));
             }
         }
+    }
 
-        if req.method == "GET" {
-            match self.serve_static(&req.path) {
-                Some(static_res) => {
-                    mut out = static_res;
-                    for amw in self.afters { amw(&base_ctx, &mut out); }
-                    return out;
-                }
-                None => {}
-            }
+    func serve_request(&self, conn: &net.TcpStream) -> Result[int, String] {
+        if let Ok(request) = http.read_request(conn, self.read_timeout_ms) {
+            if let Ok(ctx) = make_ctx(request, Vec.new()) { return self.dispatch(conn, ctx); }
         }
-
-        nf = self.not_found_handler;
-        mut out = nf(&base_ctx);
-        for amw in self.afters { amw(&base_ctx, &mut out); }
-        return out;
+        res = bad_request("invalid request");
+        return http.write_response(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
     }
 
     func listen(&self, host: str, port: u16) -> Result[int, String] {
@@ -496,57 +568,11 @@ impl App {
                 print(f"Akis listening on http://{host}:{bound}");
             }
             mut served = 0;
+            accept_ms = if max_requests > 0 { i32(15000) } else { i32(-1) };
             while max_requests <= 0 || served < max_requests {
-                match listener.accept_timeout(i32(15000)) {
-                    Ok(conn) => {
-                        using c = conn {
-                            match http.read_request(&c, self.read_timeout_ms) {
-                                Ok(req) => {
-                                    served += 1;
-                                    mut handled = false;
-                                    if req.method == "GET" {
-                                        for sr in self.streams {
-                                            match match_route(&sr.pattern, &req.path) {
-                                                Some(params) => {
-                                                    ctx = make_ctx(clone_req(&req), params);
-                                                    sr.handler(&c, &ctx);
-                                                    handled = true;
-                                                    break;
-                                                }
-                                                None => {}
-                                            }
-                                        }
-                                        if !handled {
-                                            for wr in self.websockets {
-                                                match match_route(&wr.pattern, &req.path) {
-                                                    Some(params) => {
-                                                        ctx = make_ctx(clone_req(&req), params);
-                                                        match http.ws_upgrade(&c, &req, self.write_timeout_ms) {
-                                                            Ok(_) => { wr.handler(&c, &ctx); }
-                                                            Err(_) => {}
-                                                        }
-                                                        handled = true;
-                                                        break;
-                                                    }
-                                                    None => {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !handled {
-                                        res = self.dispatch(&req);
-                                        http.write_response(&c, res.status, &res.reason, &res.headers, &res.body, self.write_timeout_ms);
-                                    }
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if max_requests > 0 && e.contains("timed out") {
-                            break;
-                        }
-                    }
+                using conn = listener.accept_timeout(accept_ms)? {
+                    served += 1;
+                    if let Err(error) = self.serve_request(&conn) { os.eprint(f"Akis connection: {error}"); }
                 }
             }
         }

@@ -4,16 +4,17 @@
 import std.net;
 import std.http;
 import std.json;
+import std.os;
 import std.text;
 import src.akis;
 
 func require_admin_key(ctx: &akis.Ctx) -> Option[akis.Res] {
-    if ctx.path().starts_with("/admin") {
-        match ctx.header("x-api-key") {
-            Some(key) => {
-                if key == "secret123" { return None; }
+    path = ctx.path();
+    if path == "/admin" || path.starts_with("/admin/") {
+        if let Some(expected) = os.env("AKIS_DEMO_KEY") {
+            if let Some(key) = ctx.header("x-api-key") {
+                if expected != "" && key == expected { return None; }
             }
-            None => {}
         }
         return Some(akis.unauthorized("missing or invalid X-API-Key"));
     }
@@ -33,12 +34,13 @@ func greet(ctx: &akis.Ctx) -> akis.Res {
         }
         None => {}
     }
-    return akis.json_res(200, "OK", f"{{\"greeting\":\"{greeting} {name}\"}}");
+    message = f"{greeting} {name}";
+    return akis.json_res(200, "OK", f"{{\"greeting\":{json.quote(message)}}}");
 }
 
 func handle_form(ctx: &akis.Ctx) -> akis.Res {
     match ctx.form("msg") {
-        Some(msg) => { return akis.json_res(200, "OK", f"{{\"msg\":\"{msg}\"}}"); }
+        Some(msg) => { return akis.json_res(200, "OK", f"{{\"msg\":{json.quote(msg)}}}"); }
         None => { return akis.bad_request("missing msg field"); }
     }
 }
@@ -47,7 +49,7 @@ func handle_json(ctx: &akis.Ctx) -> akis.Res {
     match ctx.json() {
         Ok(doc) => {
             match json.text_at(&doc, "name") {
-                Some(name) => { return akis.json_res(200, "OK", f"{{\"hello\":\"{name}\"}}"); }
+                Some(name) => { return akis.json_res(200, "OK", f"{{\"hello\":{json.quote(name)}}}"); }
                 None => { return akis.bad_request("missing name field"); }
             }
         }
@@ -63,7 +65,7 @@ func handle_cookie(ctx: &akis.Ctx) -> akis.Res {
         Some(v) => { sid = v; }
         None => {}
     }
-    mut res = akis.json_res(200, "OK", f"{{\"sid\":\"{sid}\"}}");
+    mut res = akis.json_res(200, "OK", f"{{\"sid\":{json.quote(sid)}}}");
     res.set_cookie("seen", "1", "/", true);
     return res;
 }
@@ -73,39 +75,30 @@ func admin_secret(ctx: &akis.Ctx) -> akis.Res {
 }
 
 func custom_404(ctx: &akis.Ctx) -> akis.Res {
-    return akis.json_res(404, "Not Found", f"{{\"error\":\"route not found\",\"path\":\"{ctx.path()}\"}}");
+    return akis.json_res(404, "Not Found", f"{{\"error\":\"route not found\",\"path\":{json.quote(ctx.path())}}}");
 }
 
-func stream_events(conn: &net.TcpStream, ctx: &akis.Ctx) {
-    akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(2000));
-    akis.stream_chunk(conn, "akis-", i32(2000));
-    akis.stream_chunk(conn, "kemal-", i32(2000));
-    akis.stream_chunk(conn, "stream", i32(2000));
-    akis.stream_end(conn, i32(2000));
+func stream_events(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+    akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(2000))?;
+    for chunk in ["akis-", "kemal-", "stream"] { akis.stream_chunk(conn, chunk, i32(2000))?; }
+    return akis.stream_end(conn, i32(2000));
 }
 
-func ws_echo(conn: &net.TcpStream, ctx: &akis.Ctx) {
-    while true {
-        match akis.ws_recv(conn, i32(3000)) {
-            Ok(msg) => {
-                match msg.opcode {
-                    http.WsOpcode.Close => {
-                        empty: Vec[u8] = Vec.new();
-                        http.ws_send(conn, http.WsOpcode.Close, &empty, false, i32(2000));
-                        break;
-                    }
-                    http.WsOpcode.Text => {
-                        t = text.from_bytes(&msg.payload).unwrap();
-                        akis.ws_send_text(conn, f"akis:{t}", i32(2000));
-                    }
-                    _ => {
-                        http.ws_send(conn, msg.opcode, &msg.payload, false, i32(2000));
-                    }
-                }
+func ws_echo(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+    mut message = akis.ws_recv(conn, i32(3000))?;
+    while message.opcode != http.WsOpcode.Close {
+        match message.opcode {
+            http.WsOpcode.Text => {
+                value = text.from_bytes(&message.payload)?;
+                akis.ws_send_text(conn, f"akis:{value}", i32(2000))?;
             }
-            Err(_) => { break; }
+            http.WsOpcode.Binary => { http.ws_send(conn, http.WsOpcode.Binary, &message.payload, false, i32(2000))?; }
+            http.WsOpcode.Ping => { http.ws_send(conn, http.WsOpcode.Pong, &message.payload, false, i32(2000))?; }
+            _ => {}
         }
+        message = akis.ws_recv(conn, i32(3000))?;
     }
+    return http.ws_send(conn, http.WsOpcode.Close, &message.payload, false, i32(2000));
 }
 
 func main() {
@@ -134,7 +127,9 @@ func main() {
     app.get("/cookie", handle_cookie);
     app.get("/admin/secret", admin_secret);
     app.stream("/stream", stream_events);
+    app.stream("/admin/stream", stream_events);
     app.ws("/ws", ws_echo);
+    app.ws("/admin/ws", ws_echo);
     app.static_dir("/static", &static_root);
     app.on_not_found(custom_404);
 
