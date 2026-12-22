@@ -46,6 +46,11 @@ def one(wire):
         return response
 
 
+if context is not None:
+    # A browser may cancel a TCP connection before sending the TLS ClientHello.
+    with socket.create_connection(('127.0.0.1', port), timeout=2):
+        pass
+
 with connect() as conn, conn.makefile('rb') as stream:
     conn.sendall(request(b'/json', b'Content-Type: application/json\r\nContent-Length: 15\r\n',
                          b'POST', b'{"name":"nili"}'))
