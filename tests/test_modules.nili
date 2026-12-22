@@ -108,3 +108,63 @@ func test_middleware_etag_bearer_and_req_id() {
     rid = middleware.make_request_id_for("GET", "/health");
     if !rid.starts_with("akis-") { panic(rid); }
 }
+
+func test_router_typed_params() {
+    mut table = router.new_table();
+    table.add(0, "GET", "/orders/:id<int>");
+    table.add(1, "GET", "/posts/:slug<alpha>");
+    table.add(2, "GET", "/tokens/:uid<uuid>");
+
+    mut ok_int: Vec[String] = Vec.new();
+    ok_int.push(String.from("orders"));
+    ok_int.push(String.from("42"));
+    r1 = table.lookup("GET", &ok_int);
+    match r1.status {
+        router.LookupStatus.Matched => {
+            if r1.entry_id != 0 || r1.captured_names[0] != "id" || r1.captured_values[0] != "42" {
+                panic("bad int capture");
+            }
+        }
+        _ => { panic("expected int match"); }
+    }
+
+    mut bad_int: Vec[String] = Vec.new();
+    bad_int.push(String.from("orders"));
+    bad_int.push(String.from("abc"));
+    r2 = table.lookup("GET", &bad_int);
+    match r2.status {
+        router.LookupStatus.NotFound => {}
+        _ => { panic("non-int should not match :id<int>"); }
+    }
+
+    mut ok_slug: Vec[String] = Vec.new();
+    ok_slug.push(String.from("posts"));
+    ok_slug.push(String.from("hello_world-2026"));
+    r3 = table.lookup("GET", &ok_slug);
+    match r3.status {
+        router.LookupStatus.Matched => {
+            if r3.entry_id != 1 || r3.captured_names[0] != "slug" { panic("bad slug capture"); }
+        }
+        _ => { panic("expected slug match"); }
+    }
+
+    mut ok_uuid: Vec[String] = Vec.new();
+    ok_uuid.push(String.from("tokens"));
+    ok_uuid.push(String.from("550e8400-e29b-41d4-a716-446655440000"));
+    r4 = table.lookup("GET", &ok_uuid);
+    match r4.status {
+        router.LookupStatus.Matched => {
+            if r4.entry_id != 2 || r4.captured_names[0] != "uid" { panic("bad uuid capture"); }
+        }
+        _ => { panic("expected uuid match"); }
+    }
+
+    mut bad_uuid: Vec[String] = Vec.new();
+    bad_uuid.push(String.from("tokens"));
+    bad_uuid.push(String.from("not-a-uuid"));
+    r5 = table.lookup("GET", &bad_uuid);
+    match r5.status {
+        router.LookupStatus.NotFound => {}
+        _ => { panic("invalid uuid should not match"); }
+    }
+}

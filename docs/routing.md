@@ -30,6 +30,7 @@ app.clear_prefix();
 ## Dynamic Parameters & Wildcards
 
 - `:name` captures a single decoded path segment (`ctx.param("name")`).
+- Typed parameter constraints: `:id<int>` (ASCII digits), `:slug<alpha>` (alphanumeric + `-`/`_`), and `:id<uuid>` (36-char hex UUID format). Captured parameter names omit the `<type>` suffix.
 - `*path` captures the remaining tail joined by `/` (`ctx.param("path")`).
 - Duplicate parameter names in a single pattern are rejected.
 - Path segments are decoded once; `%2F`, `%5C`, control characters, `.`, and `..` are rejected with `400 Bad Request`.

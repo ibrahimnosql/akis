@@ -3,7 +3,7 @@
 # Akis
 
 **Fast, native HTTP/HTTPS web framework for [Nili](https://github.com/ibrahimnosql/nili).**  
-Clean routing, SSR templates, HMAC sessions, and HTTP/HTTPS streaming and WebSockets without a proxy or `curl` subprocess.
+Routing with typed params, SSR templates, HMAC sessions, JWT, OpenAPI 3.1, HTTP/HTTPS streaming, and WebSockets.
 
 ![Nili](https://img.shields.io/badge/language-Nili-38bdf8?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux-1e293b?style=flat-square&logo=linux&logoColor=white)
@@ -52,11 +52,14 @@ For single-process apps with shared state, use `app.listen("127.0.0.1", u16(8080
 
 | Subsystem | Module | What it does |
 | --- | --- | --- |
-| **Router** | `src/router.nili` | First-segment bucketed routing, `:param` & `*wildcard`, route groups, `HEAD` → `GET` fallback, `OPTIONS` `204` + `Allow`, RFC 9110 `405` |
+| **Router** | `src/router.nili` | First-segment bucketed routing, `:param` & typed `:id<int>`, `:slug<alpha>`, `:id<uuid>`, `*wildcard`, route groups, `HEAD` → `GET` fallback, `OPTIONS` `204` + `Allow`, RFC 9110 `405` |
 | **Templates** | `src/template.nili` | Auto-escaped `{{var}}`, raw `{{{html}}}`, `{% if %}...{% else %}...{% endif %}`, layout composition |
-| **Sessions** | `src/session.nili` | Pure-Nili SHA-256 & HMAC-SHA256 signed cookies with constant-time verify (`HttpOnly`, `Secure`, `SameSite`) |
+| **Sessions & CSRF** | `src/session.nili`, `src/csrf.nili` | Pure-Nili SHA-256 & HMAC-SHA256 signed cookies and stateless CSRF tokens with constant-time verification |
+| **Auth & Validation** | `src/jwt.nili`, `src/validate.nili` | RFC 7519 **HS256 JWT** (`exp`/`nbf` checks) and declarative JSON schema validator (`422` details) |
+| **OpenAPI 3.1** | `src/openapi.nili` | Native OpenAPI 3.1 JSON spec generator and dark-mode interactive API explorer HTML |
+| **Cache & Range** | `src/cache.nili`, `src/range.nili` | In-memory TTL response cache and RFC 9110 byte-range slicer (`206 Partial Content`, `416`) |
 | **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming, SSE, and WebSocket on HTTP and HTTPS listeners |
-| **Worker Pool** | `src/workers.nili` | Safe multi-threaded `std.thread.each` server — Nili statically verifies handlers share no mutable globals |
+| **Worker Pool & Shutdown** | `src/workers.nili`, `src/shutdown.nili` | Safe multi-threaded `std.thread.each` server and graceful Linux signal drain |
 | **Static Files** | `src/static_files.nili` | Linux `openat2`-confined binary serving without symlink traversal (up to 8 MiB, Linux 5.6+) |
 | **Core Server** | `src/akis.nili` | HTTP/1.1 Keep-Alive, strict request limits, multipart uploads, forms, JSON, cookies, custom 404, native HTTPS |
 
@@ -86,11 +89,19 @@ need the system OpenSSL and SQLite link libraries.
 
 ![Akis Test Suite](assets/akis-terminal.png)
 
+## OpenAPI 3.1 & Production Starter
+
+[`examples/production_api.nili`](examples/production_api.nili) wires together HS256 JWT login/verification, `422` JSON schema validation, `/openapi.json`, `/docs`, and HTTP Byte-Range `206` downloads:
+
+![Akis OpenAPI 3.1 Docs UI](assets/akis-openapi.png)
+
 ## Examples
 
 | File | Description |
 | --- | --- |
+| [`examples/production_api.nili`](examples/production_api.nili) | **Production API Starter** — HS256 JWT auth, `422`/`201` schema validation, OpenAPI 3.1 `/openapi.json` & `/docs`, and HTTP Range `206`/`416` |
 | [`examples/ssr_blog.nili`](examples/ssr_blog.nili) | **Akis Notes** — dark-mode SSR app with templates, HMAC cookie login, HTML forms, static CSS, and `/api/notes` |
+| [`examples/sqlite_api.nili`](examples/sqlite_api.nili) | Persistent SQLite CRUD API with restart safety tests |
 | [`examples/rest_api.nili`](examples/rest_api.nili) | REST CRUD (`/items`), route groups (`/api/v1/ping`), multipart uploads, rate limiter, streaming, WebSocket, and HTTPS |
 | [`examples/realtime_sse.nili`](examples/realtime_sse.nili) | Server-Sent Events (`/events`) and WebSocket echo (`/ws`) on either HTTP or HTTPS |
 | [`examples/bench_server.nili`](examples/bench_server.nili) | Stateless 4-worker server used by `make bench` |
@@ -105,11 +116,11 @@ need the system OpenSSL and SQLite link libraries.
 
 ```text
 akis/
-├── src/          akis, router, middleware, template, session, static_files, workers
-├── examples/     ssr_blog, rest_api, realtime_sse, bench_server, public/style.css
+├── src/          akis, router, middleware, template, session, csrf, jwt, validate, openapi, cache, range, static_files, workers, shutdown
+├── examples/     production_api, ssr_blog, sqlite_api, rest_api, realtime_sse, bench_server, public/style.css
 ├── docs/         routing.md, middleware.md, templates-and-sessions.md
-├── tests/        request_targets, test_modules, http_pipeline, keep_alive, static_files, bench_akis
-└── assets/       akis-ssr-app.png, akis-bench.png, akis-terminal.png
+├── tests/        request_targets, test_modules, test_extensions, http_pipeline, keep_alive, static_files, https_streaming, wss, bench_akis
+└── assets/       akis-ssr-app.png, akis-openapi.png, akis-bench.png, akis-terminal.png
 ```
 
 ## License

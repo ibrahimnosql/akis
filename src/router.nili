@@ -75,6 +75,40 @@ func has_name(names: &mut Vec[String], target: str) -> bool {
     return false;
 }
 
+func matches_constraint(val: str, constraint: str) -> bool {
+    if constraint == "" { return true; }
+    vb = val.bytes();
+    if len(vb) == 0 { return false; }
+    if constraint == "int" {
+        for b in vb {
+            if b < u8('0') || b > u8('9') { return false; }
+        }
+        return true;
+    }
+    if constraint == "alpha" {
+        for b in vb {
+            is_az = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z'));
+            is_09 = b >= u8('0') && b <= u8('9');
+            if !is_az && !is_09 && b != u8('-') && b != u8('_') { return false; }
+        }
+        return true;
+    }
+    if constraint == "uuid" {
+        if len(vb) != 36 { return false; }
+        for i in 0..36 {
+            b = vb[i];
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if b != u8('-') { return false; }
+            } else {
+                is_hex = (b >= u8('0') && b <= u8('9')) || (b >= u8('a') && b <= u8('f')) || (b >= u8('A') && b <= u8('F'));
+                if !is_hex { return false; }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 func match_pat(pat: &Vec[String], actual: &Vec[String], names: &mut Vec[String], vals: &mut Vec[String]) -> bool {
     for i in 0..len(pat) {
         seg = pat[i].clone();
@@ -88,8 +122,19 @@ func match_pat(pat: &Vec[String], actual: &Vec[String], names: &mut Vec[String],
         }
         if i >= len(actual) { return false; }
         if seg.starts_with(":") {
-            name = seg.slice(1, len(seg));
+            raw_name = seg.slice(1, len(seg));
+            mut name = raw_name.clone();
+            mut constraint = String.new();
+            match raw_name.find("<") {
+                Some(lt) => {
+                    if !raw_name.ends_with(">") { return false; }
+                    name = raw_name.slice(0, lt);
+                    constraint = raw_name.slice(lt + 1, len(raw_name) - 1);
+                }
+                None => {}
+            }
             if name == "" || has_name(names, &name) { return false; }
+            if !matches_constraint(actual[i], &constraint) { return false; }
             names.push(name);
             vals.push(actual[i].clone());
         } else if seg != actual[i] {
