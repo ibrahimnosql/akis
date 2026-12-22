@@ -64,10 +64,12 @@ func main() {
 
 ![Akis Test Suite](assets/akis-terminal.png)
 
+`make test` and `make examples` require the SQLite and OpenSSL link libraries (`libsqlite3-dev` and `libssl-dev` on Debian/Ubuntu). The compiler defaults to `nili` from `PATH`; override it with `NILI=/path/to/nili/build/nili`.
+
 ```sh
-make test      # unit tests + full HTTP/TLS/SSR/worker-pool integration suite
-make bench     # multi-worker HTTP/1.1 Keep-Alive throughput & latency benchmark
-make examples  # compiles all 4 example apps with -O3 into build/
+make test      # unit tests and Linux integration suite
+make bench     # multi-worker HTTP/1.1 keep-alive throughput and latency
+make examples  # compiles the example apps with -O3 into build/
 ```
 
 ## Architecture
@@ -84,6 +86,7 @@ akis/
 │   └── workers.nili       # Safe multi-threaded worker pool (std.thread.each)
 ├── examples/
 │   ├── rest_api.nili      # Full REST CRUD, groups, multipart, rate limit, WS, stream, TLS
+│   ├── sqlite_api.nili    # Persistent SQLite REST CRUD, with bound parameters
 │   ├── ssr_blog.nili      # Dark-mode SSR "Akis Notes" app (templates + HMAC cookies + CSS)
 │   ├── realtime_sse.nili  # Server-Sent Events (/events) + WebSocket (/ws)
 │   ├── bench_server.nili  # Stateless multi-worker benchmark server
@@ -99,6 +102,7 @@ akis/
 │   ├── keep_alive.py
 │   ├── multipart.py
 │   ├── upload_echo.nili
+│   ├── sqlite_api.py
 │   ├── static_files.py
 │   ├── test_akis.sh
 │   └── bench_akis.sh
@@ -120,6 +124,7 @@ akis/
 | [`examples/ssr_blog.nili`](examples/ssr_blog.nili) | Full-stack SSR **Akis Notes** app with dark-mode UI, HMAC signed cookie login, HTML forms, and `/api/notes` |
 | [`examples/realtime_sse.nili`](examples/realtime_sse.nili) | Live Server-Sent Events (`/events`) + WebSocket echo (`/ws`) |
 | [`examples/bench_server.nili`](examples/bench_server.nili) | Stateless 4-worker server used by `make bench` |
+| [`examples/sqlite_api.nili`](examples/sqlite_api.nili) | Persistent SQLite CRUD. Run `build/sqlite_api ./items.db` and use the loopback port printed at startup; restarting with the same database preserves `/items`. |
 
 ## License
 

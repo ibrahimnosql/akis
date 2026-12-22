@@ -271,3 +271,8 @@ tries=0
 while [ ! -s "$tmp/uport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
 python3 "$root/tests/multipart.py" "$(cat "$tmp/uport")"
 wait "$spid"
+
+# 20. Persistent SQLite CRUD over loopback, including a real process restart.
+cp "$root/examples/sqlite_api.nili" "$tmp/sqlite_api.nili"
+"$nili" build "$tmp/sqlite_api.nili" -o "$tmp/sqlite_api" -lsqlite3 -lcrypto
+python3 "$root/tests/sqlite_api.py" "$tmp/sqlite_api"

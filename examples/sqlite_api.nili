@@ -1,0 +1,210 @@
+import std.json;
+import std.os;
+import src.akis;
+
+// SQLite's connection and statement handles are opaque.
+extern func sqlite3_open_v2(path: str, db: **u8, flags: i32, vfs: *u8) -> i32;
+extern func sqlite3_close(db: *u8) -> i32;
+extern func sqlite3_errmsg(db: *u8) -> *u8;
+extern func sqlite3_errstr(code: i32) -> *u8;
+extern func sqlite3_busy_timeout(db: *u8, ms: i32) -> i32;
+extern func sqlite3_exec(db: *u8, sql: str, callback: *u8, arg: *u8, error: **u8) -> i32;
+extern func sqlite3_prepare_v2(db: *u8, sql: str, bytes: i32, stmt: **u8, tail: **u8) -> i32;
+extern func sqlite3_bind_int64(stmt: *u8, index: i32, value: i64) -> i32;
+extern func sqlite3_bind_text(stmt: *u8, index: i32, value: *u8, bytes: i32, destructor: *u8) -> i32;
+extern func sqlite3_step(stmt: *u8) -> i32;
+extern func sqlite3_finalize(stmt: *u8) -> i32;
+extern func sqlite3_column_int64(stmt: *u8, column: i32) -> i64;
+extern func sqlite3_column_text(stmt: *u8, column: i32) -> *u8;
+extern func sqlite3_column_bytes(stmt: *u8, column: i32) -> i32;
+extern func sqlite3_last_insert_rowid(db: *u8) -> i64;
+extern func sqlite3_changes(db: *u8) -> i32;
+
+SQLITE_OK = i32(0);
+SQLITE_ROW = i32(100);
+SQLITE_DONE = i32(101);
+SQLITE_OPEN_READWRITE_CREATE = i32(0x06);
+
+// listen_n dispatches serially, and serve owns the connection until it returns.
+mut db: *u8 = ptr_from(0);
+
+ikwid func prepare(sql: str) -> *u8 {
+    mut stmt: *u8 = ptr_from(0);
+    if sqlite3_prepare_v2(db, sql, -1, ptr_to(stmt), ptr_from(0)) != SQLITE_OK {
+        return ptr_from(0);
+    }
+    return stmt;
+}
+
+func database_error() -> akis.Res {
+    return akis.json_res(500, "Internal Server Error", "{\"error\":\"database unavailable\"}");
+}
+
+func encode_item(id: i64, name: str) -> String {
+    return f"{{\"id\":{id},\"name\":{json.quote(name)}}}";
+}
+
+ikwid func read_item(stmt: *u8) -> Option[String] {
+    bytes = sqlite3_column_text(stmt, 1);
+    if is_null(bytes) { return None; }
+    // Column text is borrowed only until SQLite steps or finalizes this statement.
+    name = from_c(bytes);
+    if len(name) != int(sqlite3_column_bytes(stmt, 1)) { return None; }
+    return Some(encode_item(sqlite3_column_int64(stmt, 0), name));
+}
+
+func request_item_name(ctx: &akis.Ctx) -> Option[String] {
+    if let Ok(body) = ctx.json() {
+        if let Some(name) = json.text_at(&body, "name") {
+            if len(name) <= 200 && !name.contains("\0") && name.trim() != "" { return Some(name); }
+        }
+    }
+    return None;
+}
+
+func invalid_name() -> akis.Res {
+    return akis.bad_request("name must be a nonblank JSON string of at most 200 bytes without NUL");
+}
+
+func request_item_id(ctx: &akis.Ctx) -> i64 {
+    if let Some(id) = ctx.param("id") {
+        if !id.starts_with("+") { return i64(parse_int(id).unwrap_or(0)); }
+    }
+    return 0;
+}
+
+func invalid_id() -> akis.Res {
+    return akis.bad_request("item id must be a positive integer");
+}
+
+ikwid func list_items(ctx: &akis.Ctx) -> akis.Res {
+    stmt = prepare("SELECT id, name FROM items ORDER BY id");
+    if is_null(stmt) { return database_error(); }
+    defer sqlite3_finalize(stmt);
+    mut body = String.from("[");
+    mut first = true;
+    mut status = sqlite3_step(stmt);
+    while status == SQLITE_ROW {
+        if let Some(item) = read_item(stmt) {
+            if !first { body.push(","); }
+            body.push(item);
+            first = false;
+        } else {
+            return database_error();
+        }
+        status = sqlite3_step(stmt);
+    }
+    if status != SQLITE_DONE { return database_error(); }
+    body.push("]");
+    return akis.json_res(200, "OK", body);
+}
+
+ikwid func create_item(ctx: &akis.Ctx) -> akis.Res {
+    if let Some(name) = request_item_name(ctx) {
+        stmt = prepare("INSERT INTO items (name) VALUES (?1)");
+        if is_null(stmt) { return database_error(); }
+        defer sqlite3_finalize(stmt);
+        // NULL is SQLITE_STATIC: name stays alive until this statement is finalized.
+        if sqlite3_bind_text(stmt, 1, name.as_ptr(), i32(len(name)), ptr_from(0)) != SQLITE_OK ||
+           sqlite3_step(stmt) != SQLITE_DONE { return database_error(); }
+        id = sqlite3_last_insert_rowid(db);
+        mut response = akis.json_res(201, "Created", encode_item(id, name));
+        response.set_header("Location", f"/items/{id}");
+        return response;
+    }
+    return invalid_name();
+}
+
+ikwid func get_item(ctx: &akis.Ctx) -> akis.Res {
+    id = request_item_id(ctx);
+    if id < 1 { return invalid_id(); }
+    stmt = prepare("SELECT id, name FROM items WHERE id = ?1");
+    if is_null(stmt) { return database_error(); }
+    defer sqlite3_finalize(stmt);
+    if sqlite3_bind_int64(stmt, 1, id) != SQLITE_OK { return database_error(); }
+    status = sqlite3_step(stmt);
+    if status == SQLITE_DONE { return akis.not_found(); }
+    if status == SQLITE_ROW {
+        if let Some(item) = read_item(stmt) { return akis.json_res(200, "OK", item); }
+    }
+    return database_error();
+}
+
+ikwid func update_item(ctx: &akis.Ctx) -> akis.Res {
+    id = request_item_id(ctx);
+    if id < 1 { return invalid_id(); }
+    if let Some(name) = request_item_name(ctx) {
+        stmt = prepare("UPDATE items SET name = ?1 WHERE id = ?2");
+        if is_null(stmt) { return database_error(); }
+        defer sqlite3_finalize(stmt);
+        // As in create_item, the bound name outlives the statement.
+        if sqlite3_bind_text(stmt, 1, name.as_ptr(), i32(len(name)), ptr_from(0)) != SQLITE_OK ||
+           sqlite3_bind_int64(stmt, 2, id) != SQLITE_OK ||
+           sqlite3_step(stmt) != SQLITE_DONE { return database_error(); }
+        if sqlite3_changes(db) == 0 { return akis.not_found(); }
+        return akis.json_res(200, "OK", encode_item(id, name));
+    }
+    return invalid_name();
+}
+
+ikwid func delete_item(ctx: &akis.Ctx) -> akis.Res {
+    id = request_item_id(ctx);
+    if id < 1 { return invalid_id(); }
+    stmt = prepare("DELETE FROM items WHERE id = ?1");
+    if is_null(stmt) { return database_error(); }
+    defer sqlite3_finalize(stmt);
+    if sqlite3_bind_int64(stmt, 1, id) != SQLITE_OK ||
+       sqlite3_step(stmt) != SQLITE_DONE { return database_error(); }
+    if sqlite3_changes(db) == 0 { return akis.not_found(); }
+    return akis.json_res(200, "OK", "{\"deleted\":true}");
+}
+
+ikwid func serve(path: str, port_file: str, max_requests: int) -> Result[int, String] {
+    // Treat relative paths as filesystem paths, even if they look like SQLite's :memory: or URI names.
+    mut connection: *u8 = ptr_from(0);
+    opened = if path.starts_with("/") {
+        sqlite3_open_v2(path, ptr_to(connection), SQLITE_OPEN_READWRITE_CREATE, ptr_from(0))
+    } else {
+        sqlite3_open_v2(f"./{path}", ptr_to(connection), SQLITE_OPEN_READWRITE_CREATE, ptr_from(0))
+    };
+    // SQLite can return an allocated handle even when opening fails.
+    defer sqlite3_close(connection);
+    if opened != SQLITE_OK { return Err(f"SQLite open: {from_c(sqlite3_errstr(opened))}"); }
+    if sqlite3_busy_timeout(connection, 1000) != SQLITE_OK {
+        return Err(f"SQLite busy timeout: {from_c(sqlite3_errmsg(connection))}");
+    }
+    if sqlite3_exec(connection, "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)",
+                    ptr_from(0), ptr_from(0), ptr_from(0)) != SQLITE_OK {
+        return Err(f"SQLite schema: {from_c(sqlite3_errmsg(connection))}");
+    }
+    db = connection;
+    // IF NOT EXISTS alone can succeed with an incompatible table of the same name.
+    schema = prepare("SELECT id, name FROM items LIMIT 0");
+    if is_null(schema) { return Err(f"SQLite schema: {from_c(sqlite3_errmsg(connection))}"); }
+    sqlite3_finalize(schema);
+
+    mut app = akis.new();
+    app.get("/items", list_items);
+    app.post("/items", create_item);
+    app.get("/items/:id", get_item);
+    app.put("/items/:id", update_item);
+    app.delete("/items/:id", delete_item);
+    return app.listen_n("127.0.0.1", u16(0), port_file, max_requests);
+}
+
+func main() {
+    if arg_count() < 2 || arg_count() > 4 || arg(1) == "" {
+        os.eprint("usage: sqlite_api DATABASE_PATH [PORT_FILE [MAX_REQUESTS]]");
+        os.exit(2);
+    }
+    port_file = if arg_count() > 2 { arg(2) } else { String.new() };
+    max_requests = if arg_count() > 3 { parse_int(arg(3)).unwrap_or(-1) } else { 0 };
+    if arg_count() > 3 && max_requests < 1 {
+        os.eprint("MAX_REQUESTS must be a positive integer");
+        os.exit(2);
+    }
+    if let Err(error) = serve(arg(1), port_file, max_requests) {
+        os.eprint(error);
+        os.exit(1);
+    }
+}
