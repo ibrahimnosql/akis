@@ -168,7 +168,7 @@ func custom_404(ctx: &akis.Ctx) -> akis.Res {
     return akis.json_res(404, "Not Found", f"{{\"error\":\"route not found\",\"path\":{json.quote(ctx.path())}}}");
 }
 
-func stream_events(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+func stream_events(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
     akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(2000))?;
     for chunk in ["akis-", "kemal-", "stream"] { akis.stream_chunk(conn, chunk, i32(2000))?; }
     return akis.stream_end(conn, i32(2000));

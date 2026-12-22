@@ -15,7 +15,7 @@ examples:
 	cp -R src "$$tmp/src"; \
 	for example in rest_api ssr_blog realtime_sse bench_server sqlite_api; do \
 		cp "examples/$$example.nili" "$$tmp/$$example.nili"; \
-		case "$$example" in sqlite_api) set -- -lsqlite3 -lcrypto ;; *) set -- ;; esac; \
+		case "$$example" in sqlite_api) set -- -lsqlite3 -lssl -lcrypto ;; *) set -- ;; esac; \
 		"$(NILI)" build "$$tmp/$$example.nili" -o "build/$$example" -O3 "$$@"; \
 	done
 

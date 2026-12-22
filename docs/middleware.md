@@ -33,12 +33,20 @@ if !limiter.allow() {
 ## Server-Sent Events (SSE)
 
 ```nili
-func events(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+func events(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
     akis.sse_start(conn, i32(3000))?;
     akis.sse_event(conn, "tick", "{\"seq\":1}", i32(3000))?;
     return akis.stream_end(conn, i32(3000));
 }
 ```
+
+Import `std.http` for `http.Stream`. Register the same streaming handler with
+`app.stream(...)` for HTTP or HTTPS. Chunked routes require HTTP/1.1 and close the
+connection after the terminating chunk. They write their own headers; `before`
+guards still run, and `after` hooks can decorate any buffered rejection.
+
+For the realtime example, `build/realtime_sse PORT_FILE 0 CERT.pem KEY.pem`
+serves `/events` over HTTPS on the port written to `PORT_FILE`.
 
 ## Multi-Threaded Worker Pool (`src/workers.nili`)
 

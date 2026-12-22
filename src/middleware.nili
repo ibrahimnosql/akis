@@ -1,5 +1,4 @@
 // Akis production middleware utilities & Server-Sent Events (SSE) helpers.
-import std.net;
 import std.http;
 import std.os;
 
@@ -87,24 +86,33 @@ func str_bytes(s: str) -> Vec[u8] {
     return out;
 }
 
-pub func sse_start(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
+pub func sse_start(stream: &http.Stream, timeout_ms: i32) -> Result[int, String] {
     mut headers: Vec[http.Header] = Vec.new();
     headers.push(http.Header { name: String.from("Content-Type"), value: String.from("text/event-stream; charset=utf-8") });
     headers.push(http.Header { name: String.from("Cache-Control"), value: String.from("no-cache") });
-    headers.push(http.Header { name: String.from("Connection"), value: String.from("keep-alive") });
     headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from("Akis") });
-    return http.write_chunked_start(stream, 200, "OK", &headers, timeout_ms);
+    return stream.write_chunked_start(200, "OK", &headers, timeout_ms);
 }
 
-pub func sse_event(stream: &net.TcpStream, event_name: str, data: str, timeout_ms: i32) -> Result[int, String] {
+pub func sse_event(stream: &http.Stream, event_name: str, data: str, timeout_ms: i32) -> Result[int, String] {
+    if event_name.contains("\r") || event_name.contains("\n") {
+        return Err(String.from("SSE event name must fit on one line"));
+    }
     mut frame = String.new();
-    if event_name != "" {
-        frame.push(f"event: {event_name}\n");
+    if event_name != "" { frame.push(f"event: {event_name}\n"); }
+    bytes = data.bytes();
+    mut start = 0;
+    mut pos = 0;
+    while pos < len(bytes) {
+        if bytes[pos] == u8('\r') || bytes[pos] == u8('\n') {
+            frame.push(f"data: {data.slice(start, pos)}\n");
+            if bytes[pos] == u8('\r') && pos + 1 < len(bytes) && bytes[pos + 1] == u8('\n') {
+                pos += 1;
+            }
+            start = pos + 1;
+        }
+        pos += 1;
     }
-    for line in data.split("\n") {
-        frame.push(f"data: {line}\n");
-    }
-    frame.push("\n");
-    bytes = str_bytes(&frame);
-    return http.write_chunk(stream, &bytes, timeout_ms);
+    frame.push(f"data: {data.slice(start, pos)}\n\n");
+    return stream.write_chunk(&str_bytes(&frame), timeout_ms);
 }

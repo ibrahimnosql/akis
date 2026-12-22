@@ -1,0 +1,48 @@
+import std.http;
+import std.net;
+import src.akis;
+
+func guard(ctx: &akis.Ctx) -> Option[akis.Res] {
+    if ctx.path().starts_with("/guarded/") {
+        if let Some(value) = ctx.header("x-allow-stream") {
+            if value == "yes" { return None; }
+        }
+        return Some(akis.forbidden("stream denied"));
+    }
+    return None;
+}
+
+func events(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
+    port = u16(parse_int(ctx.param("control").unwrap()).unwrap());
+    name = ctx.param("name").unwrap();
+    akis.sse_start(conn, i32(3000))?;
+    akis.sse_event(conn, "first", f"hello {name}\r\nnext line\r", i32(3000))?;
+    using gate = net.tcp_connect_timeout("127.0.0.1", port, i32(3000))? {
+        release = gate.read_timeout(1, i32(5000))?;
+        if len(release) != 1 || release[0] != u8(82) { panic("stream was not released"); }
+    }
+    akis.sse_event(conn, "second", "released", i32(3000))?;
+    return akis.stream_end(conn, i32(3000));
+}
+
+func chunks(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
+    name = ctx.param("name").unwrap();
+    akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(3000))?;
+    akis.stream_chunk(conn, "café-", i32(3000))?;
+    akis.stream_chunk(conn, "", i32(3000))?;
+    akis.stream_chunk(conn, &name, i32(3000))?;
+    return akis.stream_end(conn, i32(3000));
+}
+
+func health(ctx: &akis.Ctx) -> akis.Res {
+    return akis.ok("healthy");
+}
+
+func main() {
+    mut app = akis.new();
+    app.before(guard);
+    app.stream("/events/:control/:name", events);
+    app.stream("/guarded/:name", chunks);
+    app.get("/health", health);
+    app.listen_tls_n("127.0.0.1", u16(0), arg(2), arg(3), arg(1), 5).unwrap();
+}

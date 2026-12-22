@@ -654,12 +654,17 @@ struct Route {
 
 struct StreamRoute {
     pattern: String,
+    handler: func(&http.Stream, &Ctx) -> Result[int, String],
+}
+
+struct WebSocketRoute {
+    pattern: String,
     handler: func(&net.TcpStream, &Ctx) -> Result[int, String],
 }
 
 enum Action {
     Response(func(&Ctx) -> Res),
-    Stream(func(&net.TcpStream, &Ctx) -> Result[int, String]),
+    Stream(func(&http.Stream, &Ctx) -> Result[int, String]),
     WebSocket(func(&net.TcpStream, &Ctx) -> Result[int, String]),
     MethodNotAllowed(String),
     Fallback,
@@ -687,7 +692,7 @@ pub struct App {
     routes: Vec[Route],
     table: router.RouteTable,
     streams: Vec[StreamRoute],
-    websockets: Vec[StreamRoute],
+    websockets: Vec[WebSocketRoute],
     statics: Vec[StaticMount],
     befores: Vec[func(&Ctx) -> Option[Res]],
     afters: Vec[func(&Ctx, &mut Res)],
@@ -833,14 +838,14 @@ impl App {
         print("──────────────────────────────────────────");
     }
 
-    func stream(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
+    func stream(mut self, pattern: str, handler: func(&http.Stream, &Ctx) -> Result[int, String]) {
         full = join_pattern(&self.prefix, pattern);
         self.streams.push(StreamRoute { pattern: full, handler: handler });
     }
 
     func ws(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx) -> Result[int, String]) {
         full = join_pattern(&self.prefix, pattern);
-        self.websockets.push(StreamRoute { pattern: full, handler: handler });
+        self.websockets.push(WebSocketRoute { pattern: full, handler: handler });
     }
 
     func static_dir(mut self, prefix: str, fs_dir: str) {
@@ -951,22 +956,14 @@ impl App {
         return reuse;
     }
 
-    func write(&self, conn: &net.TcpStream, ctx: &Ctx, res: Res, keep_alive: bool) -> Result[DispatchResult, String] {
-        return self.write_until(conn, ctx, res, keep_alive, &shutdown.disabled());
-    }
-
-    func write_until(&self, conn: &net.TcpStream, ctx: &Ctx, res: Res, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
+    func write_until(&self, conn: &http.Stream, ctx: &Ctx, res: Res, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
         mut response = res;
         reuse = self.prepare_response(ctx, &mut response, keep_alive, stop);
-        n = http.write_response(conn, response.status, response.reason, &response.headers, &response.body, self.write_timeout_ms)?;
+        n = conn.write_response(response.status, response.reason, &response.headers, &response.body, self.write_timeout_ms)?;
         return Ok(DispatchResult { written: n, reuse: reuse });
     }
 
-    func dispatch(&self, conn: &net.TcpStream, context: Ctx, keep_alive: bool) -> Result[DispatchResult, String] {
-        return self.dispatch_until(conn, context, keep_alive, &shutdown.disabled());
-    }
-
-    func dispatch_until(&self, conn: &net.TcpStream, context: Ctx, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
+    func dispatch_until(&self, conn: &http.Stream, context: Ctx, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
         mut ctx = context;
         selected = self.select(&ctx);
         action = selected.action;
@@ -977,13 +974,25 @@ impl App {
         }
         match action {
             Action.Response(handler) => { return self.write_until(conn, &ctx, handler(&ctx), keep_alive, stop); }
-            Action.Stream(handler) => { return Ok(DispatchResult { written: handler(conn, &ctx)?, reuse: false }); }
+            Action.Stream(handler) => {
+                if ctx.req.version != "HTTP/1.1" {
+                    return self.write_until(conn, &ctx, bad_request("streaming requires HTTP/1.1"), false, stop);
+                }
+                return Ok(DispatchResult { written: handler(conn, &ctx)?, reuse: false });
+            }
             Action.WebSocket(handler) => {
                 if !websocket_requested(&ctx) {
                     return self.write_until(conn, &ctx, bad_request("invalid WebSocket upgrade"), false, stop);
                 }
-                http.ws_upgrade(conn, &ctx.req, self.write_timeout_ms)?;
-                return Ok(DispatchResult { written: handler(conn, &ctx)?, reuse: false });
+                match conn {
+                    http.Stream.Tcp(socket) => {
+                        http.ws_upgrade(socket, &ctx.req, self.write_timeout_ms)?;
+                        return Ok(DispatchResult { written: handler(socket, &ctx)?, reuse: false });
+                    }
+                    http.Stream.Tls(_) => {
+                        return self.write_until(conn, &ctx, bad_request("WebSocket is not supported over TLS"), false, stop);
+                    }
+                }
             }
             Action.MethodNotAllowed(allow) => {
                 if ctx.req.method == "OPTIONS" {
@@ -1004,64 +1013,20 @@ impl App {
         }
     }
 
-    func write_tls(&self, conn: &tls.TlsStream, ctx: &Ctx, res: Res, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
-        mut response = res;
-        reuse = self.prepare_response(ctx, &mut response, keep_alive, stop);
-        n = http.write_response_tls(conn, response.status, response.reason, &response.headers, &response.body, self.write_timeout_ms)?;
-        return Ok(DispatchResult { written: n, reuse: reuse });
-    }
-
-    func dispatch_tls(&self, conn: &tls.TlsStream, context: Ctx, keep_alive: bool) -> Result[int, String] {
-        sent = self.dispatch_tls_until(conn, context, keep_alive, &shutdown.disabled())?;
-        return Ok(sent.written);
-    }
-
-    func dispatch_tls_until(&self, conn: &tls.TlsStream, context: Ctx, keep_alive: bool, stop: &shutdown.Stop) -> Result[DispatchResult, String] {
-        mut ctx = context;
-        selected = self.select(&ctx);
-        action = selected.action;
-        ctx.params = selected.params;
-        for mw in self.befores {
-            if let Some(early) = mw(&ctx) {
-                return self.write_tls(conn, &ctx, early, keep_alive, stop);
-            }
-        }
-        mut res = not_found();
-        match action {
-            Action.Response(handler) => { res = handler(&ctx); }
-            Action.MethodNotAllowed(allow) => {
-                if ctx.req.method == "OPTIONS" {
-                    res = no_content();
-                    res.set_header("Allow", &allow);
-                } else {
-                    res = method_not_allowed(&allow);
-                }
-            }
-            Action.Fallback => {
-                if ctx.req.method == "GET" || ctx.req.method == "HEAD" {
-                    if let Some(sres) = self.serve_static(&ctx.segments) { res = sres; }
-                    else { res = self.not_found_handler(&ctx); }
-                } else { res = self.not_found_handler(&ctx); }
-            }
-            _ => { res = bad_request("streaming/ws not supported on this TLS helper"); }
-        }
-        return self.write_tls(conn, &ctx, res, keep_alive, stop);
-    }
-
-    func serve_request(&self, conn: &net.TcpStream) -> Result[int, String] {
+    func serve_request(&self, conn: &http.Stream) -> Result[int, String] {
         mut reader = http.request_reader();
-        match reader.read_tcp(conn, &http.request_limits(), self.read_timeout_ms) {
+        match reader.read_stream(conn, &http.request_limits(), self.read_timeout_ms) {
             Ok(request) => {
                 if let Ok(ctx) = make_ctx(request, Vec.new()) {
-                    sent = self.dispatch(conn, ctx, false)?;
+                    sent = self.dispatch_until(conn, ctx, false, &shutdown.disabled())?;
                     return Ok(sent.written);
                 }
                 res = bad_request("invalid request");
-                return http.write_response(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                return conn.write_response(res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
             }
             Err(error) => {
                 if let Some(res) = read_failure(&error) {
-                    return http.write_response(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                    return conn.write_response(res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
                 }
                 return Ok(0);
             }
@@ -1087,7 +1052,7 @@ impl App {
             while max_requests <= 0 || served < max_requests {
                 accepted = stop.accept_tcp(&listener, accept_ms)?;
                 if let Some(ready) = accepted {
-                    using conn = ready {
+                    using conn = http.Stream.Tcp(ready) {
                         remaining = if max_requests > 0 { max_requests - served } else { 0 };
                         served += self.handle_connection_until(&conn, remaining, &stop);
                     }
@@ -1097,17 +1062,17 @@ impl App {
         return Ok(0);
     }
 
-    func handle_connection(&self, conn: &net.TcpStream, max_remaining: int) -> int {
+    func handle_connection(&self, conn: &http.Stream, max_remaining: int) -> int {
         return self.handle_connection_until(conn, max_remaining, &shutdown.disabled());
     }
 
-    func handle_connection_until(&self, conn: &net.TcpStream, max_remaining: int, stop: &shutdown.Stop) -> int {
+    func handle_connection_until(&self, conn: &http.Stream, max_remaining: int, stop: &shutdown.Stop) -> int {
         mut served = 0;
         mut reader = http.request_reader();
         limits = http.request_limits();
         for slot in 1..101 {
             if (max_remaining > 0 && served >= max_remaining) || stop.requested() { break; }
-            result = reader.read_tcp(conn, &limits, self.read_timeout_ms);
+            result = reader.read_stream(conn, &limits, self.read_timeout_ms);
             if stop.requested() { break; }
             match result {
                 Ok(request) => {
@@ -1122,7 +1087,7 @@ impl App {
                         }
                         Err(_) => {
                             res = bad_request("invalid request");
-                            http.write_response(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                            conn.write_response(res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
                             break;
                         }
                     }
@@ -1130,7 +1095,7 @@ impl App {
                 Err(error) => {
                     if let Some(res) = read_failure(&error) {
                         served += 1;
-                        http.write_response(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                        conn.write_response(res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
                     }
                     break;
                 }
@@ -1165,9 +1130,9 @@ impl App {
                     }
                     Ok(accepted) => {
                         if let Some(ready) = accepted {
-                            using conn = ready {
+                            using conn = http.Stream.Tls(ready) {
                                 remaining = if max_requests > 0 { max_requests - served } else { 0 };
-                                served += self.handle_tls_connection(&conn, remaining, &stop);
+                                served += self.handle_connection_until(&conn, remaining, &stop);
                             }
                         } else { break; }
                     }
@@ -1177,66 +1142,28 @@ impl App {
         return Ok(0);
     }
 
-    func handle_tls_connection(&self, conn: &tls.TlsStream, max_remaining: int, stop: &shutdown.Stop) -> int {
-        mut served = 0;
-        mut reader = http.request_reader();
-        limits = http.request_limits();
-        for slot in 1..101 {
-            if (max_remaining > 0 && served >= max_remaining) || stop.requested() { break; }
-            result = reader.read_tls(conn, &limits, self.read_timeout_ms);
-            if stop.requested() { break; }
-            match result {
-                Ok(request) => {
-                    served += 1;
-                    keep = slot < 100 && (max_remaining <= 0 || served < max_remaining) && wants_keep_alive(&request);
-                    match make_ctx(request, Vec.new()) {
-                        Ok(ctx) => {
-                            match self.dispatch_tls_until(conn, ctx, keep, stop) {
-                                Ok(sent) => { if !sent.reuse { break; } }
-                                Err(error) => { os.eprint(f"Akis TLS connection: {error}"); break; }
-                            }
-                        }
-                        Err(_) => {
-                            res = bad_request("invalid request");
-                            http.write_response_tls(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    if let Some(res) = read_failure(&error) {
-                        served += 1;
-                        http.write_response_tls(conn, res.status, res.reason, &res.headers, &res.body, self.write_timeout_ms);
-                    }
-                    break;
-                }
-            }
-        }
-        return served;
-    }
 }
 
-pub func stream_start(stream: &net.TcpStream, status: int, reason: str, content_type: str, timeout_ms: i32) -> Result[int, String] {
+pub func stream_start(stream: &http.Stream, status: int, reason: str, content_type: str, timeout_ms: i32) -> Result[int, String] {
     mut headers: Vec[http.Header] = Vec.new();
     headers.push(http.Header { name: String.from("Content-Type"), value: String.from(content_type) });
     headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from("Akis") });
-    return http.write_chunked_start(stream, status, reason, &headers, timeout_ms);
+    return stream.write_chunked_start(status, reason, &headers, timeout_ms);
 }
 
-pub func stream_chunk(stream: &net.TcpStream, text_chunk: str, timeout_ms: i32) -> Result[int, String] {
-    data = str_bytes(text_chunk);
-    return http.write_chunk(stream, &data, timeout_ms);
+pub func stream_chunk(stream: &http.Stream, text_chunk: str, timeout_ms: i32) -> Result[int, String] {
+    return stream.write_chunk(&str_bytes(text_chunk), timeout_ms);
 }
 
-pub func stream_end(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
-    return http.write_chunked_end(stream, timeout_ms);
+pub func stream_end(stream: &http.Stream, timeout_ms: i32) -> Result[int, String] {
+    return stream.write_chunked_end(timeout_ms);
 }
 
-pub func sse_start(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
+pub func sse_start(stream: &http.Stream, timeout_ms: i32) -> Result[int, String] {
     return middleware.sse_start(stream, timeout_ms);
 }
 
-pub func sse_event(stream: &net.TcpStream, event_name: str, data: str, timeout_ms: i32) -> Result[int, String] {
+pub func sse_event(stream: &http.Stream, event_name: str, data: str, timeout_ms: i32) -> Result[int, String] {
     return middleware.sse_event(stream, event_name, data, timeout_ms);
 }
 

@@ -167,6 +167,9 @@ wait "$spid"
 # 15b. Shutdown while idle and while an HTTP handler is active, in each server mode.
 python3 "$root/tests/shutdown.py" "$nili"
 
+# 15c. Verified TLS with separate, incrementally delivered SSE and chunked responses.
+python3 "$root/tests/https_streaming.py" "$nili"
+
 # 16. Router RFC 9110 semantics (HEAD, OPTIONS, 405 + Allow header)
 AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/rport" 3 "$tmp/public" "$tmp/site" >/dev/null 2>&1 &
 spid=$!
@@ -277,5 +280,5 @@ wait "$spid"
 
 # 20. Persistent SQLite CRUD over loopback, including a real process restart.
 cp "$root/examples/sqlite_api.nili" "$tmp/sqlite_api.nili"
-"$nili" build "$tmp/sqlite_api.nili" -o "$tmp/sqlite_api" -lsqlite3 -lcrypto
+"$nili" build "$tmp/sqlite_api.nili" -o "$tmp/sqlite_api" -lsqlite3 -lssl -lcrypto
 python3 "$root/tests/sqlite_api.py" "$tmp/sqlite_api"

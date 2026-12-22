@@ -2,6 +2,7 @@
 // Uses Nili's safe std.thread.each so the compiler statically verifies that
 // route handlers registered on `app` do not mutate shared globals across threads.
 import std.net;
+import std.http;
 import std.thread;
 import src.akis;
 import src.shutdown;
@@ -24,7 +25,7 @@ pub func serve(app: &akis.App, host: str, port: u16, workers: int, port_file: st
                 match stop.accept_tcp(&listener, accept_ms) {
                     Ok(accepted) => {
                         if let Some(ready) = accepted {
-                            using conn = ready {
+                            using conn = http.Stream.Tcp(ready) {
                                 remaining = if max_per_worker > 0 { max_per_worker - served } else { 0 };
                                 served += app.handle_connection_until(&conn, remaining, &stop);
                             }

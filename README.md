@@ -55,7 +55,7 @@ For single-process apps with shared state, use `app.listen("127.0.0.1", u16(8080
 | **Router** | `src/router.nili` | First-segment bucketed routing, `:param` & `*wildcard`, route groups, `HEAD` → `GET` fallback, `OPTIONS` `204` + `Allow`, RFC 9110 `405` |
 | **Templates** | `src/template.nili` | Auto-escaped `{{var}}`, raw `{{{html}}}`, `{% if %}...{% else %}...{% endif %}`, layout composition |
 | **Sessions** | `src/session.nili` | Pure-Nili SHA-256 & HMAC-SHA256 signed cookies with constant-time verify (`HttpOnly`, `Secure`, `SameSite`) |
-| **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), SSE, RFC 6455 WebSockets |
+| **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming and SSE over HTTP or HTTPS, RFC 6455 WebSockets |
 | **Worker Pool** | `src/workers.nili` | Safe multi-threaded `std.thread.each` server — Nili statically verifies handlers share no mutable globals |
 | **Static Files** | `src/static_files.nili` | Linux `openat2`-confined binary serving without symlink traversal (up to 8 MiB, Linux 5.6+) |
 | **Core Server** | `src/akis.nili` | HTTP/1.1 Keep-Alive, strict request limits, multipart uploads, forms, JSON, cookies, custom 404, native HTTPS |

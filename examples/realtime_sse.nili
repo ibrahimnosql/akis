@@ -8,7 +8,7 @@ func index_page(ctx: &akis.Ctx) -> akis.Res {
     return akis.html(200, "<!doctype html><html><body style='font-family:sans-serif;background:#0b0f19;color:#e6edf7;padding:32px'><h1>Akis Realtime</h1><p>Open <code>/events</code> for Server-Sent Events or connect WebSocket to <code>/ws</code>.</p></body></html>");
 }
 
-func sse_ticks(conn: &net.TcpStream, ctx: &akis.Ctx) -> Result[int, String] {
+func sse_ticks(conn: &http.Stream, ctx: &akis.Ctx) -> Result[int, String] {
     akis.sse_start(conn, i32(3000))?;
     for i in 1..4 {
         akis.sse_event(conn, "tick", f"{{\"seq\":{i},\"status\":\"ok\"}}", i32(3000))?;
@@ -42,5 +42,9 @@ func main() {
     app.get("/", index_page);
     app.stream("/events", sse_ticks);
     app.ws("/ws", ws_echo);
-    app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+    if arg_count() == 5 {
+        app.listen_tls_n("127.0.0.1", u16(0), arg(3), arg(4), &port_file, max_requests).unwrap();
+    } else {
+        app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+    }
 }
