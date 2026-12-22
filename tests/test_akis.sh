@@ -164,6 +164,9 @@ timeout -k 1s 10s "$tmp/tls_client" "$tport" "$tmp/cert.pem"
 python3 "$root/tests/keep_alive.py" "$tport" "$tmp/cert.pem"
 wait "$spid"
 
+# 15b. Shutdown while idle and while an HTTP handler is active, in each server mode.
+python3 "$root/tests/shutdown.py" "$nili"
+
 # 16. Router RFC 9110 semantics (HEAD, OPTIONS, 405 + Allow header)
 AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/rport" 3 "$tmp/public" "$tmp/site" >/dev/null 2>&1 &
 spid=$!

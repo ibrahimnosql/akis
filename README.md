@@ -14,6 +14,7 @@
 - **Safe multi-threaded worker pool** (`src/workers.nili`): opt-in `workers.serve(...)` powered by `std.thread.each` — Nili's compiler statically proves route handlers do not share mutable global state across threads.
 - **Confined static file serving** (`src/static_files.nili`): Linux `openat2` confines reads beneath the mount root without following symlinks (regular files up to 8 MiB, Linux 5.6+).
 - **Multipart uploads**: `ctx.multipart()` returns field names, optional client filenames, content types and raw bytes. Incomplete forms are rejected, not returned partially. Up to 128 parts and 8 KiB of headers per part; the request body must begin with the opening boundary. Filenames and media types are client-provided metadata, not trusted paths or file validation.
+- **Graceful shutdown (Linux)**: call `app.enable_graceful_shutdown()` before listening and before starting application threads. On `SIGINT` or `SIGTERM`, TCP, HTTPS and worker-pool servers stop taking new requests and let active handlers finish. HTTP reads and TLS handshakes keep their normal deadlines; Akis cannot interrupt a handler that does not return.
 
 ## Observed Local Benchmarks (Linux x86-64 loopback, `-O3`)
 
@@ -83,6 +84,7 @@ akis/
 │   ├── template.nili      # Auto-escaped HTML templates, conditionals, layout composition
 │   ├── session.nili       # Pure-Nili SHA-256 + HMAC-SHA256 signed cookies
 │   ├── static_files.nili  # Linux openat2-confined binary static file serving
+│   ├── shutdown.nili      # Scoped Linux SIGINT/SIGTERM shutdown for listeners
 │   └── workers.nili       # Safe multi-threaded worker pool (std.thread.each)
 ├── examples/
 │   ├── rest_api.nili      # Full REST CRUD, groups, multipart, rate limit, WS, stream, TLS
@@ -103,6 +105,8 @@ akis/
 │   ├── multipart.py
 │   ├── upload_echo.nili
 │   ├── sqlite_api.py
+│   ├── shutdown.py
+│   ├── shutdown_server.nili
 │   ├── static_files.py
 │   ├── test_akis.sh
 │   └── bench_akis.sh

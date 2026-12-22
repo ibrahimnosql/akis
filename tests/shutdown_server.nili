@@ -1,0 +1,42 @@
+import std.net;
+import src.akis;
+import src.workers;
+
+func control_port(ctx: &akis.Ctx) -> u16 {
+    return u16(parse_int(ctx.param("control").unwrap()).unwrap());
+}
+
+func inflight(ctx: &akis.Ctx) -> akis.Res {
+    using gate = net.tcp_connect_timeout("127.0.0.1", control_port(ctx), 1000).unwrap() {
+        gate.write_timeout(&"S".bytes(), 1000).unwrap();
+        if len(gate.read_timeout(1, 3000).unwrap()) != 1 { panic("handler was not released"); }
+    }
+    return akis.ok("drained");
+}
+
+func unexpected(ctx: &akis.Ctx) -> akis.Res {
+    using gate = net.tcp_connect_timeout("127.0.0.1", control_port(ctx), 1000).unwrap() {
+        gate.write_timeout(&"X".bytes(), 1000).unwrap();
+    }
+    return akis.ok("unexpected");
+}
+
+func main() {
+    mode = arg(1);
+    port_file = arg(2);
+    mut app = akis.new();
+    app.get("/inflight/:control", inflight);
+    app.get("/unexpected/:control", unexpected);
+    app.enable_graceful_shutdown();
+    if mode == "workers" {
+        workers.serve(&app, "127.0.0.1", u16(0), 4, port_file, 0).unwrap();
+    } else if mode == "tls" {
+        app.listen_tls_n("127.0.0.1", u16(0), arg(3), arg(4), port_file, 0).unwrap();
+    } else {
+        app.listen_n("127.0.0.1", u16(0), port_file, 0).unwrap();
+    }
+    if mode == "restore-mask" {
+        ordinary = akis.new();
+        ordinary.listen_n("127.0.0.1", u16(0), arg(3), 0).unwrap();
+    }
+}

@@ -4,9 +4,12 @@
 import std.net;
 import std.thread;
 import src.akis;
+import src.shutdown;
 
 pub func serve(app: &akis.App, host: str, port: u16, workers: int, port_file: str, max_per_worker: int) -> Result[int, String] {
     worker_count = max(1, workers);
+    stop = shutdown.open(app.graceful_shutdown_enabled())?;
+    defer stop.close();
     using listener = net.tcp_listen(host, port)? {
         bound = listener.local_addr().port;
         if port_file != "" {
@@ -18,12 +21,14 @@ pub func serve(app: &akis.App, host: str, port: u16, workers: int, port_file: st
         thread.each(worker_count, func(t: int) {
             mut served = 0;
             while max_per_worker <= 0 || served < max_per_worker {
-                match listener.accept_timeout(accept_ms) {
+                match stop.accept_tcp(&listener, accept_ms) {
                     Ok(accepted) => {
-                        using conn = accepted {
-                            remaining = if max_per_worker > 0 { max_per_worker - served } else { 0 };
-                            served += app.handle_connection(&conn, remaining);
-                        }
+                        if let Some(ready) = accepted {
+                            using conn = ready {
+                                remaining = if max_per_worker > 0 { max_per_worker - served } else { 0 };
+                                served += app.handle_connection_until(&conn, remaining, &stop);
+                            }
+                        } else { break; }
                     }
                     Err(_) => {
                         if max_per_worker > 0 { break; }

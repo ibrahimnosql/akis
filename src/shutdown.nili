@@ -1,0 +1,135 @@
+// Linux shutdown scope. Block before creating workers so they inherit the mask.
+import std.net;
+import std.tls;
+
+struct SignalSet { bits: [u64; 16] } // 128-byte libc sigset_t
+struct SignalPoll { fd: i32, events: i16, returned: i16 }
+
+extern func sigemptyset(set: *SignalSet) -> i32;
+extern func sigaddset(set: *SignalSet, signal: i32) -> i32;
+extern func pthread_sigmask(how: i32, set: *SignalSet, old: *SignalSet) -> i32;
+extern func signalfd(fd: i32, set: *SignalSet, flags: i32) -> i32;
+extern func poll(watch: *SignalPoll, count: uint, milliseconds: i32) -> i32;
+extern func read(fd: i32, bytes: *u8, capacity: uint) -> int;
+extern func close(fd: i32) -> i32;
+extern func __errno_location() -> *i32;
+extern func nili_net_monotonic_ms() -> int;
+
+ACCEPT_SLICE_MS = 100;
+
+pub struct Stop {
+    private fd: i32,
+    private previous: SignalSet,
+}
+
+pub func disabled() -> Stop {
+    return Stop { fd: -1, previous: SignalSet { bits: [0; 16] } };
+}
+
+pub func open(enabled: bool) -> Result[Stop, String] {
+    if !enabled { return Ok(disabled()); }
+    mut previous = SignalSet { bits: [0; 16] };
+    ikwid {
+        mut watched = SignalSet { bits: [0; 16] };
+        sigemptyset(ptr_to(watched));
+        sigaddset(ptr_to(watched), 2); // SIGINT
+        sigaddset(ptr_to(watched), 15); // SIGTERM
+        fd = signalfd(-1, ptr_to(watched), 0x80800); // SFD_CLOEXEC | SFD_NONBLOCK
+        if fd < 0 { return Err(String.from("Akis shutdown: cannot open signalfd")); }
+        if pthread_sigmask(0, ptr_to(watched), ptr_to(previous)) != 0 { // SIG_BLOCK
+            close(fd);
+            return Err(String.from("Akis shutdown: cannot block SIGTERM and SIGINT"));
+        }
+        return Ok(Stop { fd: fd, previous: previous });
+    }
+}
+
+ikwid func monotonic_ms() -> int {
+    return nili_net_monotonic_ms();
+}
+
+// The standard listener types do not expose their file descriptors. Bound each
+// accept wait without restarting the caller's overall deadline on every slice.
+func deadline(milliseconds: i32) -> int {
+    if milliseconds < 0 { return 0; }
+    return monotonic_ms() + int(milliseconds);
+}
+
+func accept_slice(until: int) -> i32 {
+    if until == 0 { return i32(ACCEPT_SLICE_MS); }
+    return i32(max(0, min(ACCEPT_SLICE_MS, until - monotonic_ms())));
+}
+
+func retry_timeout(until: int, message: str, expected: str) -> bool {
+    return message == expected && (until == 0 || monotonic_ms() < until);
+}
+
+impl Stop {
+    func requested(&self) -> bool {
+        if self.fd < 0 { return false; }
+        ikwid {
+            mut watch = SignalPoll { fd: self.fd, events: 1, returned: 0 }; // POLLIN
+            mut ready = poll(ptr_to(watch), 1, 0);
+            while ready < 0 && __errno_location().read() == 4 { // EINTR
+                ready = poll(ptr_to(watch), 1, 0);
+            }
+            // No reader clears readiness while a server is running, so this
+            // is a level-triggered stop latch shared by all Akis workers.
+            return ready != 0;
+        }
+    }
+
+    func accept_tcp(&self, listener: &net.TcpListener, milliseconds: i32) -> Result[Option[net.TcpStream], String] {
+        if self.fd < 0 { return Ok(Some(listener.accept_timeout(milliseconds)?)); }
+        until = deadline(milliseconds);
+        while !self.requested() {
+            match listener.accept_timeout(accept_slice(until)) {
+                Ok(conn) => { return Ok(Some(conn)); }
+                Err(error) => {
+                    if !retry_timeout(until, error, "tcp accept: timed out") {
+                        if self.requested() { return Ok(None); }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    func accept_tls(&self, listener: &tls.TlsListener, milliseconds: i32, handshake_ms: i32) -> Result[Option[tls.TlsStream], tls.AcceptError] {
+        if self.fd < 0 { return Ok(Some(listener.accept_with_deadlines(milliseconds, handshake_ms)?)); }
+        until = deadline(milliseconds);
+        while !self.requested() {
+            match listener.accept_with_deadlines(accept_slice(until), handshake_ms) {
+                Ok(conn) => { return Ok(Some(conn)); }
+                Err(error) => {
+                    match error {
+                        tls.AcceptError.Listener(message) => {
+                            if !retry_timeout(until, message, "tls accept: timed out") {
+                                if self.requested() { return Ok(None); }
+                                return Err(tls.AcceptError.Listener(message));
+                            }
+                        }
+                        tls.AcceptError.Peer(message) => { return Err(tls.AcceptError.Peer(message)); }
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    func close(self) {
+        if self.fd < 0 { return; }
+        ikwid {
+            // All workers have joined. Consume the pending stop signals
+            // before restoring the serving thread's original signal mask.
+            mut pending: [u64; 64] = [0; 64]; // four 128-byte signalfd_siginfo records
+            mut count = read(self.fd, ptr_from(uint(ptr_to(pending[0]))), 512);
+            while count < 0 && __errno_location().read() == 4 {
+                count = read(self.fd, ptr_from(uint(ptr_to(pending[0]))), 512);
+            }
+            close(self.fd);
+            pthread_sigmask(2, ptr_to(self.previous), ptr_from(0)); // SIG_SETMASK
+        }
+    }
+}
