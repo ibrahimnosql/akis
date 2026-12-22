@@ -15,7 +15,7 @@ Akis runs a single validated middleware pipeline across HTTP, static, streaming,
 | `akis.mw_powered_by` | Adds `X-Powered-By: Akis` and `X-Request-Method` |
 | `akis.mw_request_id` | Adds a stateless `X-Request-Id` derived from timestamp + FNV-1a hash |
 | `akis.mw_etag` | Computes weak FNV-1a `ETag` on `200 GET/HEAD` and returns `304 Not Modified` on `If-None-Match` hit |
-| `akis.mw_gzip` | Pure-Nili RFC 1952 gzip compression on `200 GET` responses `>= 128` bytes when `Accept-Encoding` allows `gzip` (sets `Content-Encoding: gzip` and `Vary: Accept-Encoding`) |
+| `akis.mw_gzip` | Negotiates gzip on `200 GET/HEAD` responses of at least 128 bytes. Honors `q=0`, uses gzip only when smaller, and advertises `Vary: Accept-Encoding` on both gzip and identity representations. |
 | `akis.mw_logger` | Prints `[METHOD] /path -> status` |
 
 ## Bearer Tokens & Rate Limiting

@@ -93,7 +93,7 @@ need the system OpenSSL and SQLite link libraries.
 
 ## OpenAPI 3.1 & Production Starter
 
-[`examples/production_api.nili`](examples/production_api.nili) wires together HS256 JWT login/verification, `422` JSON schema validation, `/openapi.json`, `/docs`, and HTTP Byte-Range `206` downloads:
+[`examples/production_api.nili`](examples/production_api.nili) wires together HS256 JWT login/verification, `422` JSON schema validation, `/openapi.json`, `/docs`, and HTTP Byte-Range `206` downloads. The login route is a loopback demo: it validates fields, not real user credentials. Replace the demo authentication and signing configuration before deployment.
 
 ![Akis OpenAPI 3.1 Docs UI](assets/akis-openapi.png)
 

@@ -547,19 +547,41 @@ pub func mw_logger(ctx: &Ctx, res: &mut Res) {
     middleware.log_request(&ctx.req.method, &ctx.req.path, res.status, 0);
 }
 
+func request_accepts_gzip(req: &http.Request) -> bool {
+    mut first = -1;
+    mut combined = String.new();
+    for i in 0..len(req.headers) {
+        if !ascii_equal(req.headers[i].name, "accept-encoding") { continue; }
+        if first < 0 { first = i; }
+        else {
+            if combined == "" { combined.push(req.headers[first].value); }
+            combined.push(",");
+            combined.push(req.headers[i].value);
+        }
+    }
+    if first < 0 { return false; }
+    if combined == "" { return compress.accepts_gzip(req.headers[first].value); }
+    return compress.accepts_gzip(&combined);
+}
+
 pub func mw_gzip(ctx: &Ctx, res: &mut Res) {
-    if res.status != 200 || ctx.req.method != "GET" || len(res.body) < 128 { return; }
+    if res.status != 200 || (ctx.req.method != "GET" && ctx.req.method != "HEAD") || len(res.body) < 128 { return; }
+    mut varies = false;
     for h in res.headers {
         if ascii_equal(&h.name, "content-encoding") { return; }
-    }
-    if let Some(ae) = ctx.header("Accept-Encoding") {
-        if !compress.accepts_gzip(&ae) { return; }
-        gz = compress.gzip_compress(&res.body);
-        if len(gz) < len(res.body) {
-            res.body = gz;
-            res.set_header("Content-Encoding", "gzip");
-            res.set_header("Vary", "Accept-Encoding");
+        if ascii_equal(&h.name, "vary") {
+            for part in h.value.split(",") {
+                field = part.trim();
+                if field == "*" || ascii_equal(field, "accept-encoding") { varies = true; break; }
+            }
         }
+    }
+    if !varies { res.set_header("Vary", "Accept-Encoding"); }
+    if !request_accepts_gzip(&ctx.req) { return; }
+    gz = compress.gzip_compress(&res.body);
+    if len(gz) < len(res.body) {
+        res.body = gz;
+        res.set_header("Content-Encoding", "gzip");
     }
 }
 

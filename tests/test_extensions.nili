@@ -172,8 +172,12 @@ func test_gzip_crc32_and_header() {
     sum = compress.crc32(&vec);
     if sum != u32(0xcbf43926) { panic(f"bad crc32: {sum}"); }
 
-    if !compress.accepts_gzip("br, gzip;q=0.9, deflate") { panic("should accept gzip"); }
-    if compress.accepts_gzip("deflate, br") { panic("should not accept gzip"); }
+    for value in ["br, gzip;q=0.9, deflate", "GZIP; Q=0.001", "br, *;q=1.000"] {
+        if !compress.accepts_gzip(value) { panic(f"should accept gzip: {value}"); }
+    }
+    for value in ["deflate, br", "gzip;q=0", "gzip;q=0.000, *;q=1", "gzip;q=1.001", "gzip;q=0.1234"] {
+        if compress.accepts_gzip(value) { panic(f"should not accept gzip: {value}"); }
+    }
 
     sample = "Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili!";
     gz = compress.gzip_str(sample);

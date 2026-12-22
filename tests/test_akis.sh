@@ -292,3 +292,8 @@ wait "$spid"
 cp "$root/examples/sqlite_api.nili" "$tmp/sqlite_api.nili"
 "$nili" build "$tmp/sqlite_api.nili" -o "$tmp/sqlite_api" -lsqlite3 -lssl -lcrypto
 python3 "$root/tests/sqlite_api.py" "$tmp/sqlite_api"
+
+# 21. Exercise the current API starter and its negotiated wire responses.
+cp "$root/examples/production_api.nili" "$tmp/production_api.nili"
+"$nili" build "$tmp/production_api.nili" -o "$tmp/production_api" -O3
+python3 "$root/tests/production_api.py" "$tmp/production_api"

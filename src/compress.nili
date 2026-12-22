@@ -177,15 +177,44 @@ pub func gzip_str(s: str) -> Vec[u8] {
     return gzip_compress(&raw);
 }
 
+func allows_coding(parts: &Vec[String]) -> bool {
+    if len(parts) == 1 { return true; }
+    if len(parts) != 2 { return false; }
+    weight = parts[1].trim();
+    if !weight.starts_with("q=") { return false; }
+    q = weight.slice(2, len(weight)).bytes();
+    if len(q) == 0 || len(q) > 5 { return false; }
+    whole = q[0];
+    if whole != u8('0') && whole != u8('1') { return false; }
+    if len(q) == 1 { return whole == u8('1'); }
+    if q[1] != u8('.') { return false; }
+
+    mut positive = whole == u8('1');
+    for i in 2..len(q) {
+        b = q[i];
+        if b < u8('0') || b > u8('9') || (whole == u8('1') && b != u8('0')) { return false; }
+        if b != u8('0') { positive = true; }
+    }
+    return positive;
+}
+
 pub func accepts_gzip(accept_encoding: str) -> bool {
     mut low = String.new();
     for b in accept_encoding.bytes() {
         if b >= u8('A') && b <= u8('Z') { low.push_char(char(b + u8(32))); }
         else { low.push_char(char(b)); }
     }
+    mut saw_gzip = false;
+    mut wildcard = false;
     for part in low.split(",") {
-        token = part.split(";")[0].trim();
-        if token == "gzip" { return true; }
+        fields = part.split(";");
+        token = fields[0].trim();
+        if token == "gzip" {
+            saw_gzip = true;
+            if allows_coding(&fields) { return true; }
+        } else if token == "*" && allows_coding(&fields) {
+            wildcard = true;
+        }
     }
-    return false;
+    return !saw_gzip && wildcard;
 }
