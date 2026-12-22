@@ -5,6 +5,8 @@ import src.openapi;
 import src.cache;
 import src.csrf;
 import src.range;
+import src.compress;
+import src.metrics;
 
 func test_jwt_base64url_roundtrip() {
     mut data: Vec[u8] = Vec.new();
@@ -162,4 +164,43 @@ func test_http_byte_ranges() {
     }
     cr = range.content_range_header(2, 5, 10);
     if cr != "bytes 2-5/10" { panic(cr); }
+}
+
+func test_gzip_crc32_and_header() {
+    mut vec: Vec[u8] = Vec.new();
+    for b in "123456789".bytes() { vec.push(b); }
+    sum = compress.crc32(&vec);
+    if sum != u32(0xcbf43926) { panic(f"bad crc32: {sum}"); }
+
+    if !compress.accepts_gzip("br, gzip;q=0.9, deflate") { panic("should accept gzip"); }
+    if compress.accepts_gzip("deflate, br") { panic("should not accept gzip"); }
+
+    sample = "Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili! Akis native HTTP/HTTPS web framework in Nili!";
+    gz = compress.gzip_str(sample);
+    if len(gz) < 18 || gz[0] != u8(0x1f) || gz[1] != u8(0x8b) || gz[2] != u8(0x08) {
+        panic("invalid gzip magic header");
+    }
+    if len(gz) >= len(sample) {
+        panic(f"expected compression smaller than {len(sample)}, got {len(gz)}");
+    }
+}
+
+func test_metrics_prometheus_and_json() {
+    mut m = metrics.new_metrics();
+    m.record("GET", "/health", 200, 1);
+    m.record("GET", "/health", 200, 3);
+    m.record("POST", "/users", 422, 5);
+    m.record("GET", "/boom", 500, 9);
+
+    prom = m.to_prometheus();
+    if !prom.contains("akis_http_requests_total 4") { panic(prom); }
+    if !prom.contains("class=\"2xx\"} 2") { panic(prom); }
+    if !prom.contains("class=\"4xx\"} 1") { panic(prom); }
+    if !prom.contains("class=\"5xx\"} 1") { panic(prom); }
+    if !prom.contains("akis_http_request_duration_ms_max 9") { panic(prom); }
+
+    raw_j = m.to_json();
+    doc = json.parse(&raw_j).unwrap();
+    if json.int_at(&doc, "total_requests").unwrap() != 4 { panic(raw_j); }
+    if json.int_at(&doc, "latency_ms.max").unwrap() != 9 { panic(raw_j); }
 }

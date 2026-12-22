@@ -1,0 +1,191 @@
+// Pure-Nili RFC 1952 Gzip compressor (CRC-32 + RFC 1951 Fixed-Huffman LZ77 Deflate).
+// Zero external zlib / C linker dependencies.
+
+pub func crc32(data: &Vec[u8]) -> u32 {
+    mut crc = u64(0xffffffff);
+    poly = u64(0xedb88320);
+    for b in data {
+        crc = crc ^ u64(b);
+        for _ in 0..8 {
+            if (crc & u64(1)) != u64(0) {
+                crc = (crc >> u64(1)) ^ poly;
+            } else {
+                crc = crc >> u64(1);
+            }
+        }
+    }
+    return u32((crc ^ u64(0xffffffff)) & u64(0xffffffff));
+}
+
+struct BitWriter {
+    bytes: Vec[u8],
+    buf: u64,
+    bits: int,
+}
+
+func new_bw() -> BitWriter {
+    return BitWriter { bytes: Vec.new(), buf: u64(0), bits: 0 };
+}
+
+impl BitWriter {
+    // Write `count` bits LSB-first (Deflate standard order).
+    func write_lsb(mut self, val: u64, count: int) {
+        self.buf = self.buf | (val << u64(self.bits));
+        self.bits += count;
+        while self.bits >= 8 {
+            self.bytes.push(u8(self.buf & u64(0xff)));
+            self.buf = self.buf >> u64(8);
+            self.bits -= 8;
+        }
+    }
+
+    // Write a Huffman code MSB-first (bit-reversed into LSB-first stream).
+    func write_huff(mut self, code: u64, count: int) {
+        mut i = count - 1;
+        while i >= 0 {
+            bit = (code >> u64(i)) & u64(1);
+            self.write_lsb(bit, 1);
+            i -= 1;
+        }
+    }
+
+    func flush(mut self) {
+        if self.bits > 0 {
+            self.bytes.push(u8(self.buf & u64(0xff)));
+            self.buf = u64(0);
+            self.bits = 0;
+        }
+    }
+}
+
+func emit_lit(bw: &mut BitWriter, lit: int) {
+    // RFC 1951 Section 3.2.6 fixed Huffman codes:
+    //   0..143   -> 8 bits: 00110000 + lit
+    //   144..255 -> 9 bits: 110010000 + (lit - 144)
+    //   256..279 -> 7 bits: 0000000 + (lit - 256)
+    //   280..287 -> 8 bits: 11000000 + (lit - 280)
+    if lit <= 143 {
+        bw.write_huff(u64(0x30 + lit), 8);
+    } else if lit <= 255 {
+        bw.write_huff(u64(0x190 + (lit - 144)), 9);
+    } else if lit <= 279 {
+        bw.write_huff(u64(lit - 256), 7);
+    } else {
+        bw.write_huff(u64(0xc0 + (lit - 280)), 8);
+    }
+}
+
+func emit_length(bw: &mut BitWriter, length: int) {
+    bases = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    extras = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+    mut idx = 0;
+    for i in 0..29 {
+        if length >= bases[i] { idx = i; }
+    }
+    emit_lit(bw, 257 + idx);
+    ex = extras[idx];
+    if ex > 0 {
+        bw.write_lsb(u64(length - bases[idx]), ex);
+    }
+}
+
+func emit_dist(bw: &mut BitWriter, dist: int) {
+    bases = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    extras = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+    mut idx = 0;
+    for i in 0..30 {
+        if dist >= bases[i] { idx = i; }
+    }
+    bw.write_huff(u64(idx), 5);
+    ex = extras[idx];
+    if ex > 0 {
+        bw.write_lsb(u64(dist - bases[idx]), ex);
+    }
+}
+
+func push_u32_le(out: &mut Vec[u8], v: u64) {
+    out.push(u8(v & u64(0xff)));
+    out.push(u8((v >> u64(8)) & u64(0xff)));
+    out.push(u8((v >> u64(16)) & u64(0xff)));
+    out.push(u8((v >> u64(24)) & u64(0xff)));
+}
+
+pub func gzip_compress(data: &Vec[u8]) -> Vec[u8] {
+    mut bw = new_bw();
+    // Single final block (BFINAL=1), Fixed Huffman (BTYPE=01 -> LSB-first: 1, 0)
+    bw.write_lsb(u64(1), 1);
+    bw.write_lsb(u64(1), 2);
+
+    n = len(data);
+    mut pos = 0;
+    while pos < n {
+        mut best_len = 0;
+        mut best_dist = 0;
+        if pos + 3 <= n {
+            win_start = max(0, pos - 4096);
+            max_len = min(258, n - pos);
+            mut cand = pos - 1;
+            mut steps = 0;
+            while cand >= win_start && steps < 192 {
+                steps += 1;
+                if data[cand] == data[pos] && data[cand + 1] == data[pos + 1] && data[cand + 2] == data[pos + 2] {
+                    mut mlen = 3;
+                    while mlen < max_len && data[cand + mlen] == data[pos + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_dist = pos - cand;
+                        if best_len >= 64 { break; }
+                    }
+                }
+                cand -= 1;
+            }
+        }
+        if best_len >= 3 {
+            emit_length(&mut bw, best_len);
+            emit_dist(&mut bw, best_dist);
+            pos += best_len;
+        } else {
+            emit_lit(&mut bw, int(data[pos]));
+            pos += 1;
+        }
+    }
+    emit_lit(&mut bw, 256); // End of block
+    bw.flush();
+    deflate = bw.bytes;
+
+    mut out: Vec[u8] = Vec.new();
+    // RFC 1952 gzip header (10 bytes)
+    out.push(u8(0x1f)); out.push(u8(0x8b)); // magic
+    out.push(u8(0x08)); // deflate
+    out.push(u8(0x00)); // flags
+    out.push(u8(0)); out.push(u8(0)); out.push(u8(0)); out.push(u8(0)); // mtime
+    out.push(u8(0x00)); // xfl
+    out.push(u8(0x03)); // OS: Unix
+    for b in deflate { out.push(b); }
+
+    sum = crc32(data);
+    push_u32_le(&mut out, u64(sum));
+    push_u32_le(&mut out, u64(n) & u64(0xffffffff));
+    return out;
+}
+
+pub func gzip_str(s: str) -> Vec[u8] {
+    mut raw: Vec[u8] = Vec.new();
+    for b in s.bytes() { raw.push(b); }
+    return gzip_compress(&raw);
+}
+
+pub func accepts_gzip(accept_encoding: str) -> bool {
+    mut low = String.new();
+    for b in accept_encoding.bytes() {
+        if b >= u8('A') && b <= u8('Z') { low.push_char(char(b + u8(32))); }
+        else { low.push_char(char(b)); }
+    }
+    for part in low.split(",") {
+        token = part.split(";")[0].trim();
+        if token == "gzip" { return true; }
+    }
+    return false;
+}

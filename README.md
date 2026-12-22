@@ -58,6 +58,7 @@ For single-process apps with shared state, use `app.listen("127.0.0.1", u16(8080
 | **Auth & Validation** | `src/jwt.nili`, `src/validate.nili` | RFC 7519 **HS256 JWT** (`exp`/`nbf` checks) and declarative JSON schema validator (`422` details) |
 | **OpenAPI 3.1** | `src/openapi.nili` | Native OpenAPI 3.1 JSON spec generator and dark-mode interactive API explorer HTML |
 | **Cache & Range** | `src/cache.nili`, `src/range.nili` | In-memory TTL response cache and RFC 9110 byte-range slicer (`206 Partial Content`, `416`) |
+| **Gzip & Metrics** | `src/compress.nili`, `src/metrics.nili` | Pure-Nili RFC 1952 **gzip** compressor (CRC-32 + fixed-Huffman LZ77 Deflate) and **Prometheus** / JSON HTTP metrics |
 | **Middleware & Realtime** | `src/middleware.nili` | CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag`/`304`, Bearer auth, rate limiter (`429`), chunked streaming, SSE, and WebSocket on HTTP and HTTPS listeners |
 | **Worker Pool & Shutdown** | `src/workers.nili`, `src/shutdown.nili` | Safe multi-threaded `std.thread.each` server and graceful Linux signal drain |
 | **Static Files** | `src/static_files.nili` | Linux `openat2`-confined binary serving without symlink traversal (up to 8 MiB, Linux 5.6+) |
@@ -116,7 +117,7 @@ need the system OpenSSL and SQLite link libraries.
 
 ```text
 akis/
-├── src/          akis, router, middleware, template, session, csrf, jwt, validate, openapi, cache, range, static_files, workers, shutdown
+├── src/          akis, router, middleware, template, session, csrf, jwt, validate, openapi, cache, range, compress, metrics, static_files, workers, shutdown
 ├── examples/     production_api, ssr_blog, sqlite_api, rest_api, realtime_sse, bench_server, public/style.css
 ├── docs/         routing.md, middleware.md, templates-and-sessions.md
 ├── tests/        request_targets, test_modules, test_extensions, http_pipeline, keep_alive, static_files, https_streaming, wss, bench_akis

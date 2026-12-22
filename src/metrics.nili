@@ -1,0 +1,99 @@
+// Prometheus text-exposition & JSON HTTP metrics collector for Akis.
+import std.json;
+
+pub struct RouteMetric {
+    method: String,
+    path: String,
+    count: int,
+}
+
+pub struct Metrics {
+    total_requests: int,
+    status_2xx: int,
+    status_3xx: int,
+    status_4xx: int,
+    status_5xx: int,
+    total_duration_ms: int,
+    max_duration_ms: int,
+    routes: Vec[RouteMetric],
+}
+
+pub func new_metrics() -> Metrics {
+    return Metrics {
+        total_requests: 0,
+        status_2xx: 0,
+        status_3xx: 0,
+        status_4xx: 0,
+        status_5xx: 0,
+        total_duration_ms: 0,
+        max_duration_ms: 0,
+        routes: Vec.new(),
+    };
+}
+
+impl Metrics {
+    func record(mut self, method: str, path: str, status: int, duration_ms: int) {
+        self.total_requests += 1;
+        dur = max(0, duration_ms);
+        self.total_duration_ms += dur;
+        if dur > self.max_duration_ms { self.max_duration_ms = dur; }
+
+        if status >= 200 && status < 300 { self.status_2xx += 1; }
+        else if status >= 300 && status < 400 { self.status_3xx += 1; }
+        else if status >= 400 && status < 500 { self.status_4xx += 1; }
+        else if status >= 500 { self.status_5xx += 1; }
+
+        for i in 0..len(self.routes) {
+            if self.routes[i].method == method && self.routes[i].path == path {
+                self.routes[i].count += 1;
+                return;
+            }
+        }
+        self.routes.push(RouteMetric {
+            method: String.from(method),
+            path: String.from(path),
+            count: 1,
+        });
+    }
+
+    func to_prometheus(&self) -> String {
+        mut out = String.new();
+        out.push("# HELP akis_http_requests_total Total HTTP requests handled.\n");
+        out.push("# TYPE akis_http_requests_total counter\n");
+        out.push(f"akis_http_requests_total {self.total_requests}\n");
+
+        out.push("# HELP akis_http_responses_total Responses grouped by status class.\n");
+        out.push("# TYPE akis_http_responses_total counter\n");
+        out.push(f"akis_http_responses_total{{class=\"2xx\"}} {self.status_2xx}\n");
+        out.push(f"akis_http_responses_total{{class=\"3xx\"}} {self.status_3xx}\n");
+        out.push(f"akis_http_responses_total{{class=\"4xx\"}} {self.status_4xx}\n");
+        out.push(f"akis_http_responses_total{{class=\"5xx\"}} {self.status_5xx}\n");
+
+        out.push("# HELP akis_http_request_duration_ms_sum Cumulative request latency in ms.\n");
+        out.push("# TYPE akis_http_request_duration_ms_sum counter\n");
+        out.push(f"akis_http_request_duration_ms_sum {self.total_duration_ms}\n");
+        out.push("# HELP akis_http_request_duration_ms_max Max observed request latency in ms.\n");
+        out.push("# TYPE akis_http_request_duration_ms_max gauge\n");
+        out.push(f"akis_http_request_duration_ms_max {self.max_duration_ms}\n");
+
+        if len(self.routes) > 0 {
+            out.push("# HELP akis_http_route_hits_total Hits per method and route path.\n");
+            out.push("# TYPE akis_http_route_hits_total counter\n");
+            for r in self.routes {
+                out.push(f"akis_http_route_hits_total{{method={json.quote(&r.method)},path={json.quote(&r.path)}}} {r.count}\n");
+            }
+        }
+        return out;
+    }
+
+    func to_json(&self) -> String {
+        avg_ms = if self.total_requests > 0 { self.total_duration_ms / self.total_requests } else { 0 };
+        mut out = f"{{\"total_requests\":{self.total_requests},\"status\":{{\"2xx\":{self.status_2xx},\"3xx\":{self.status_3xx},\"4xx\":{self.status_4xx},\"5xx\":{self.status_5xx}}},\"latency_ms\":{{\"avg\":{avg_ms},\"max\":{self.max_duration_ms}}},\"routes\":[";
+        for i in 0..len(self.routes) {
+            if i > 0 { out.push(","); }
+            out.push(f"{{\"method\":{json.quote(&self.routes[i].method)},\"path\":{json.quote(&self.routes[i].path)},\"count\":{self.routes[i].count}}}");
+        }
+        out.push("]}");
+        return out;
+    }
+}
