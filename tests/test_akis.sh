@@ -8,6 +8,8 @@ trap 'rm -rf "$tmp"' EXIT
 cp -R "$root/src" "$tmp/src"
 cp "$root/tests/request_targets.nili" "$tmp/request_targets.nili"
 "$nili" test "$tmp/request_targets.nili"
+cp "$root/tests/test_modules.nili" "$tmp/test_modules.nili"
+"$nili" test "$tmp/test_modules.nili"
 python3 "$root/tests/static_files.py" prepare "$tmp"
 
 cat > "$tmp/client.nili" <<'EOF'
@@ -128,35 +130,13 @@ python3 "$root/tests/http_pipeline.py" "$port"
 python3 "$root/tests/static_files.py" check "$port"
 wait "$spid"
 
-# 14. HTTP/1.1 Keep-Alive (3 sequential requests over ONE TCP socket).
-AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/kaport" 3 "$tmp/public" "$tmp/site" &
-kpid=$!
+# 14. Keep-alive, coalesced requests and framing errors using an independent TCP client.
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 25s sh "$root/examples/run.sh" "$tmp/kaport" 9 "$tmp/public" "$tmp/site" &
+spid=$!
 tries=0
 while [ ! -s "$tmp/kaport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
-kaport=$(cat "$tmp/kaport")
-python3 - "$kaport" <<'PY'
-import socket, sys
-port = int(sys.argv[1])
-with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-    for i in range(3):
-        conn = "close" if i == 2 else "keep-alive"
-        req = f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n".encode()
-        s.sendall(req)
-        data = b""
-        while b"\r\n\r\n" not in data:
-            data += s.recv(4096)
-        head, rest = data.split(b"\r\n\r\n", 1)
-        assert b"200 OK" in head, head
-        cl = 0
-        for line in head.decode().split("\r\n"):
-            if line.lower().startswith("content-length:"):
-                cl = int(line.split(":", 1)[1].strip())
-        while len(rest) < cl:
-            rest += s.recv(4096)
-        assert b"\"framework\":\"akis\"" in rest[:cl], rest
-print("Akis HTTP/1.1 Keep-Alive (3 reqs / 1 socket) passed")
-PY
-wait "$kpid"
+python3 "$root/tests/keep_alive.py" "$(cat "$tmp/kaport")"
+wait "$spid"
 
 # 15. Native HTTPS server test (listen_tls_n + verified CA client).
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
@@ -175,10 +155,109 @@ func main() {
 }
 EOF
 "$nili" build "$tmp/tls_client.nili" -o "$tmp/tls_client"
-AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/tport" 1 "$tmp/public" "$tmp/cert.pem" "$tmp/key.pem" &
-tpid=$!
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 25s sh "$root/examples/run.sh" "$tmp/tport" 10 "$tmp/public" "$tmp/cert.pem" "$tmp/key.pem" &
+spid=$!
 tries=0
 while [ ! -s "$tmp/tport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
 tport=$(cat "$tmp/tport")
 timeout -k 1s 10s "$tmp/tls_client" "$tport" "$tmp/cert.pem"
-wait "$tpid"
+python3 "$root/tests/keep_alive.py" "$tport" "$tmp/cert.pem"
+wait "$spid"
+
+# 16. Router RFC 9110 semantics (HEAD, OPTIONS, 405 + Allow header)
+AKIS_DEMO_KEY=local-demo-key NILI="$nili" timeout -k 1s 20s sh "$root/examples/run.sh" "$tmp/rport" 3 "$tmp/public" "$tmp/site" >/dev/null 2>&1 &
+spid=$!
+tries=0
+while [ ! -s "$tmp/rport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+rport=$(cat "$tmp/rport")
+python3 - "$rport" <<'PY'
+import http.client, sys
+port = int(sys.argv[1])
+def req(method, path):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        c.request(method, path)
+        r = c.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+    finally:
+        c.close()
+st, hdr, body = req("HEAD", "/health")
+assert st == 200 and body == b"" and int(hdr["content-length"]) > 0, (st, hdr, body)
+st, hdr, body = req("OPTIONS", "/items")
+assert st == 204 and "GET" in hdr.get("allow", "") and "POST" in hdr.get("allow", ""), (st, hdr)
+st, hdr, body = req("DELETE", "/health")
+assert st == 405 and "GET" in hdr.get("allow", "") and "HEAD" in hdr.get("allow", ""), (st, hdr, body)
+print("Akis RFC 9110 routing passed (HEAD, OPTIONS 204 Allow, 405 Method Not Allowed)")
+PY
+wait "$spid"
+
+# 17. Full-stack SSR Notes app (templates, HMAC cookies, static CSS, ETag/304)
+cp "$root/examples/ssr_blog.nili" "$tmp/ssr_blog.nili"
+"$nili" build "$tmp/ssr_blog.nili" -o "$tmp/ssr_blog"
+timeout -k 1s 20s "$tmp/ssr_blog" "$tmp/bport" 7 "$root/examples/public" >/dev/null 2>&1 &
+spid=$!
+tries=0
+while [ ! -s "$tmp/bport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+bport=$(cat "$tmp/bport")
+python3 - "$bport" <<'PY'
+import http.client, sys, urllib.parse
+port = int(sys.argv[1])
+def req(method, path, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        c.request(method, path, body, headers or {})
+        r = c.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+    finally:
+        c.close()
+st, hdr, html = req("GET", "/")
+assert st == 200 and b"Akis Notes" in html and "etag" in hdr and "x-request-id" in hdr, (st, hdr)
+etag = hdr["etag"]
+st, _, empty = req("GET", "/", headers={"If-None-Match": etag})
+assert st == 304 and empty == b"", (st, empty)
+st, hdr, css = req("GET", "/static/style.css")
+assert st == 200 and b"--accent" in css, (st, hdr)
+st, hdr, _ = req("POST", "/login", urllib.parse.urlencode({"user": "ibrahim"}), {"Content-Type": "application/x-www-form-urlencoded"})
+assert st == 302 and "akis_session=" in hdr.get("set-cookie", "") and "HttpOnly" in hdr.get("set-cookie", ""), (st, hdr)
+cookie = hdr["set-cookie"].split(";", 1)[0]
+st, _, html2 = req("GET", "/", headers={"Cookie": cookie})
+assert st == 200 and b"Signed in: ibrahim" in html2, (st, html2)
+st, _, _ = req("POST", "/notes", urllib.parse.urlencode({"title": "Test Note", "tag": "router", "body": "SSR works"}), {"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie})
+assert st == 302, st
+st, _, api = req("GET", "/api/notes")
+assert st == 200 and b"Test Note" in api and b"\"author\":\"ibrahim\"" in api, (st, api)
+print("Akis full-stack SSR app passed (templates, ETag/304, CSS, HMAC login, form POST, JSON API)")
+PY
+wait "$spid"
+
+# 18. Multi-threaded worker pool (src/workers.nili + stateless app)
+cp "$root/examples/bench_server.nili" "$tmp/bench_server.nili"
+"$nili" build "$tmp/bench_server.nili" -o "$tmp/bench_server"
+timeout -k 1s 20s "$tmp/bench_server" "$tmp/wport" 4 0 >/dev/null 2>&1 &
+spid=$!
+tries=0
+while [ ! -s "$tmp/wport" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+wport=$(cat "$tmp/wport")
+python3 - "$wport" <<'PY'
+import http.client, sys, threading
+port = int(sys.argv[1])
+errors = []
+def worker():
+    try:
+        for i in range(10):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            c.request("GET", f"/users/{i}")
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            assert r.status == 200 and f'"id":"{i}"'.encode() in body, (r.status, body)
+    except Exception as e:
+        errors.append(e)
+ts = [threading.Thread(target=worker) for _ in range(4)]
+for t in ts: t.start()
+for t in ts: t.join()
+assert not errors, errors
+print("Akis multi-threaded worker pool passed (4 workers x 4 concurrent clients x 10 reqs)")
+PY
+kill "$spid" 2>/dev/null || true
+wait "$spid" 2>/dev/null || true

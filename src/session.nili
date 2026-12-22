@@ -1,0 +1,217 @@
+// Akis signed cookie session module.
+// Pure-Nili SHA-256 + HMAC-SHA256 with constant-time signature verification.
+
+func mask32(x: u64) -> u64 {
+    return x & u64(0xffffffff);
+}
+
+func rotr32(x: u64, n: u64) -> u64 {
+    v = mask32(x);
+    return mask32((v >> n) | (v << (u64(32) - n)));
+}
+
+func sha256_k(i: int) -> u64 {
+    ks = [
+        u64(0x428a2f98), u64(0x71374491), u64(0xb5c0fbcf), u64(0xe9b5dba5),
+        u64(0x3956c25b), u64(0x59f111f1), u64(0x923f82a4), u64(0xab1c5ed5),
+        u64(0xd807aa98), u64(0x12835b01), u64(0x243185be), u64(0x550c7dc3),
+        u64(0x72be5d74), u64(0x80deb1fe), u64(0x9bdc06a7), u64(0xc19bf174),
+        u64(0xe49b69c1), u64(0xefbe4786), u64(0x0fc19dc6), u64(0x240ca1cc),
+        u64(0x2de92c6f), u64(0x4a7484aa), u64(0x5cb0a9dc), u64(0x76f988da),
+        u64(0x983e5152), u64(0xa831c66d), u64(0xb00327c8), u64(0xbf597fc7),
+        u64(0xc6e00bf3), u64(0xd5a79147), u64(0x06ca6351), u64(0x14292967),
+        u64(0x27b70a85), u64(0x2e1b2138), u64(0x4d2c6dfc), u64(0x53380d13),
+        u64(0x650a7354), u64(0x766a0abb), u64(0x81c2c92e), u64(0x92722c85),
+        u64(0xa2bfe8a1), u64(0xa81a664b), u64(0xc24b8b70), u64(0xc76c51a3),
+        u64(0xd192e819), u64(0xd6990624), u64(0xf40e3585), u64(0x106aa070),
+        u64(0x19a4c116), u64(0x1e376c08), u64(0x2748774c), u64(0x34b0bcb5),
+        u64(0x391c0cb3), u64(0x4ed8aa4a), u64(0x5b9cca4f), u64(0x682e6ff3),
+        u64(0x748f82ee), u64(0x78a5636f), u64(0x84c87814), u64(0x8cc70208),
+        u64(0x90befffa), u64(0xa4506ceb), u64(0xbef9a3f7), u64(0xc67178f2),
+    ];
+    return ks[i];
+}
+
+func push_u32_be(out: &mut Vec[u8], v: u64) {
+    out.push(u8((v >> u64(24)) & u64(0xff)));
+    out.push(u8((v >> u64(16)) & u64(0xff)));
+    out.push(u8((v >> u64(8)) & u64(0xff)));
+    out.push(u8(v & u64(0xff)));
+}
+
+pub func sha256_bytes(msg: &Vec[u8]) -> Vec[u8] {
+    mut data: Vec[u8] = Vec.new();
+    for b in msg { data.push(b); }
+    bit_len = u64(len(msg)) * u64(8);
+    data.push(u8(0x80));
+    while (len(data) % 64) != 56 {
+        data.push(u8(0));
+    }
+    for i in 0..8 {
+        shift = u64((7 - i) * 8);
+        data.push(u8((bit_len >> shift) & u64(0xff)));
+    }
+
+    mut h0 = u64(0x6a09e667);
+    mut h1 = u64(0xbb67ae85);
+    mut h2 = u64(0x3c6ef372);
+    mut h3 = u64(0xa54ff53a);
+    mut h4 = u64(0x510e527f);
+    mut h5 = u64(0x9b05688c);
+    mut h6 = u64(0x1f83d9ab);
+    mut h7 = u64(0x5be0cd19);
+
+    mut offset = 0;
+    while offset < len(data) {
+        mut w: Vec[u64] = Vec.new();
+        for i in 0..16 {
+            idx = offset + i * 4;
+            word = (u64(data[idx]) << u64(24))
+                 | (u64(data[idx + 1]) << u64(16))
+                 | (u64(data[idx + 2]) << u64(8))
+                 | u64(data[idx + 3]);
+            w.push(word);
+        }
+        for i in 16..64 {
+            s0 = rotr32(w[i - 15], u64(7)) ^ rotr32(w[i - 15], u64(18)) ^ (w[i - 15] >> u64(3));
+            s1 = rotr32(w[i - 2], u64(17)) ^ rotr32(w[i - 2], u64(19)) ^ (w[i - 2] >> u64(10));
+            w.push(mask32(w[i - 16] + s0 + w[i - 7] + s1));
+        }
+
+        mut a = h0;
+        mut b = h1;
+        mut c = h2;
+        mut d = h3;
+        mut e = h4;
+        mut f = h5;
+        mut g = h6;
+        mut h = h7;
+
+        for i in 0..64 {
+            big_s1 = rotr32(e, u64(6)) ^ rotr32(e, u64(11)) ^ rotr32(e, u64(25));
+            ch = (e & f) ^ ((mask32(u64(0xffffffff) ^ e)) & g);
+            temp1 = mask32(h + big_s1 + ch + sha256_k(i) + w[i]);
+            big_s0 = rotr32(a, u64(2)) ^ rotr32(a, u64(13)) ^ rotr32(a, u64(22));
+            maj = (a & b) ^ (a & c) ^ (b & c);
+            temp2 = mask32(big_s0 + maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = mask32(d + temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = mask32(temp1 + temp2);
+        }
+
+        h0 = mask32(h0 + a);
+        h1 = mask32(h1 + b);
+        h2 = mask32(h2 + c);
+        h3 = mask32(h3 + d);
+        h4 = mask32(h4 + e);
+        h5 = mask32(h5 + f);
+        h6 = mask32(h6 + g);
+        h7 = mask32(h7 + h);
+        offset += 64;
+    }
+
+    mut out: Vec[u8] = Vec.new();
+    push_u32_be(&mut out, h0);
+    push_u32_be(&mut out, h1);
+    push_u32_be(&mut out, h2);
+    push_u32_be(&mut out, h3);
+    push_u32_be(&mut out, h4);
+    push_u32_be(&mut out, h5);
+    push_u32_be(&mut out, h6);
+    push_u32_be(&mut out, h7);
+    return out;
+}
+
+func to_hex(bytes: &Vec[u8]) -> String {
+    hex = "0123456789abcdef";
+    hb = hex.bytes();
+    mut out = String.new();
+    for b in bytes {
+        out.push_char(char(hb[int(b >> u8(4))]));
+        out.push_char(char(hb[int(b & u8(0x0f))]));
+    }
+    return out;
+}
+
+func str_to_bytes(s: str) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for b in s.bytes() { out.push(b); }
+    return out;
+}
+
+pub func sha256_hex(input: str) -> String {
+    msg = str_to_bytes(input);
+    digest = sha256_bytes(&msg);
+    return to_hex(&digest);
+}
+
+pub func hmac_sha256_hex(key: str, message: str) -> String {
+    mut key_bytes = str_to_bytes(key);
+    if len(key_bytes) > 64 {
+        key_bytes = sha256_bytes(&key_bytes);
+    }
+    while len(key_bytes) < 64 {
+        key_bytes.push(u8(0));
+    }
+    mut inner: Vec[u8] = Vec.new();
+    mut outer: Vec[u8] = Vec.new();
+    for i in 0..64 {
+        inner.push(key_bytes[i] ^ u8(0x36));
+        outer.push(key_bytes[i] ^ u8(0x5c));
+    }
+    for b in message.bytes() {
+        inner.push(b);
+    }
+    inner_hash = sha256_bytes(&inner);
+    for b in inner_hash {
+        outer.push(b);
+    }
+    final_hash = sha256_bytes(&outer);
+    return to_hex(&final_hash);
+}
+
+pub func constant_time_eq(a: str, b: str) -> bool {
+    ab = a.bytes();
+    bb = b.bytes();
+    if len(ab) != len(bb) { return false; }
+    mut diff: u8 = u8(0);
+    for i in 0..len(ab) {
+        diff = diff | (ab[i] ^ bb[i]);
+    }
+    return diff == u8(0);
+}
+
+pub func sign_value(payload: str, secret: str) -> String {
+    sig = hmac_sha256_hex(secret, payload);
+    return f"{payload}.{sig}";
+}
+
+pub func verify_value(signed: str, secret: str) -> Option[String] {
+    mut last_dot = -1;
+    sb = signed.bytes();
+    for i in 0..len(sb) {
+        if sb[i] == u8('.') { last_dot = i; }
+    }
+    if last_dot <= 0 || last_dot + 1 >= len(signed) { return None; }
+    payload = signed.slice(0, last_dot);
+    provided = signed.slice(last_dot + 1, len(signed));
+    expected = hmac_sha256_hex(secret, &payload);
+    if constant_time_eq(&provided, &expected) {
+        return Some(payload);
+    }
+    return None;
+}
+
+pub func build_cookie(name: str, value: str, max_age_sec: int, http_only: bool, secure: bool, same_site: str) -> String {
+    mut out = f"{name}={value}; Path=/; Max-Age={max_age_sec}";
+    if same_site != "" { out.push(f"; SameSite={same_site}"); }
+    if http_only { out.push("; HttpOnly"); }
+    if secure { out.push("; Secure"); }
+    return out;
+}

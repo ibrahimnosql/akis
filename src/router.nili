@@ -1,0 +1,219 @@
+// Akis segment-indexed router.
+// Buckets routes by static first path segment for O(bucket) dispatch,
+// supports :param and *wildcard matching, HEAD->GET fallback, OPTIONS,
+// and RFC 9110 405 Method Not Allowed with Allow headers.
+
+pub struct RouteInfo {
+    method: String,
+    pattern: String,
+}
+
+pub struct RouteEntry {
+    id: int,
+    method: String,
+    pattern: String,
+    segments: Vec[String],
+    first_static: bool,
+    first_key: String,
+}
+
+pub struct RouteBucket {
+    key: String,
+    indices: Vec[int],
+}
+
+pub struct RouteTable {
+    entries: Vec[RouteEntry],
+    buckets: Vec[RouteBucket],
+    dynamic_indices: Vec[int],
+    root_indices: Vec[int],
+}
+
+pub enum LookupStatus {
+    Matched,
+    MethodNotAllowed,
+    NotFound,
+}
+
+pub struct LookupResult {
+    status: LookupStatus,
+    entry_id: int,
+    captured_names: Vec[String],
+    captured_values: Vec[String],
+    allow_header: String,
+}
+
+pub func new_table() -> RouteTable {
+    return RouteTable {
+        entries: Vec.new(),
+        buckets: Vec.new(),
+        dynamic_indices: Vec.new(),
+        root_indices: Vec.new(),
+    };
+}
+
+func split_pattern(pattern: str) -> Vec[String] {
+    if pattern == "/" || pattern == "" { return Vec.new(); }
+    end = if pattern.ends_with("/") { len(pattern) - 1 } else { len(pattern) };
+    if end <= 1 { return Vec.new(); }
+    return pattern.slice(1, end).split("/");
+}
+
+func join_tail(parts: &Vec[String], start: int) -> String {
+    mut out = String.new();
+    for i in start..len(parts) {
+        if i > start { out.push("/"); }
+        out.push(parts[i]);
+    }
+    return out;
+}
+
+func has_name(names: &mut Vec[String], target: str) -> bool {
+    for n in names {
+        if n == target { return true; }
+    }
+    return false;
+}
+
+func match_pat(pat: &Vec[String], actual: &Vec[String], names: &mut Vec[String], vals: &mut Vec[String]) -> bool {
+    for i in 0..len(pat) {
+        seg = pat[i].clone();
+        if seg.starts_with("*") {
+            if i + 1 != len(pat) { return false; }
+            name = seg.slice(1, len(seg));
+            if name == "" || has_name(names, &name) { return false; }
+            names.push(name);
+            vals.push(join_tail(actual, i));
+            return true;
+        }
+        if i >= len(actual) { return false; }
+        if seg.starts_with(":") {
+            name = seg.slice(1, len(seg));
+            if name == "" || has_name(names, &name) { return false; }
+            names.push(name);
+            vals.push(actual[i].clone());
+        } else if seg != actual[i] {
+            return false;
+        }
+    }
+    return len(actual) == len(pat);
+}
+
+func add_unique_method(methods: &mut Vec[String], method: str) {
+    for m in methods {
+        if m == method { return; }
+    }
+    methods.push(String.from(method));
+}
+
+func build_allow(methods: &Vec[String]) -> String {
+    mut out = String.new();
+    for i in 0..len(methods) {
+        if i > 0 { out.push(", "); }
+        out.push(methods[i]);
+    }
+    return out;
+}
+
+impl RouteTable {
+    func add(mut self, id: int, method: str, pattern: str) {
+        segs = split_pattern(pattern);
+        entry_idx = len(self.entries);
+        mut is_static = false;
+        mut fkey = String.new();
+        if len(segs) == 0 {
+            self.root_indices.push(entry_idx);
+        } else {
+            first = segs[0].clone();
+            if first.starts_with(":") || first.starts_with("*") {
+                self.dynamic_indices.push(entry_idx);
+            } else {
+                is_static = true;
+                fkey = first.clone();
+                mut found_bucket = -1;
+                for bi in 0..len(self.buckets) {
+                    if self.buckets[bi].key == first {
+                        found_bucket = bi;
+                        break;
+                    }
+                }
+                if found_bucket >= 0 {
+                    self.buckets[found_bucket].indices.push(entry_idx);
+                } else {
+                    mut idxs: Vec[int] = Vec.new();
+                    idxs.push(entry_idx);
+                    self.buckets.push(RouteBucket { key: first, indices: idxs });
+                }
+            }
+        }
+        self.entries.push(RouteEntry {
+            id: id,
+            method: String.from(method),
+            pattern: String.from(pattern),
+            segments: segs,
+            first_static: is_static,
+            first_key: fkey,
+        });
+    }
+
+    func lookup(&self, method: str, actual: &Vec[String]) -> LookupResult {
+        mut candidates: Vec[int] = Vec.new();
+        if len(actual) == 0 {
+            for idx in self.root_indices { candidates.push(idx); }
+        } else {
+            first = actual[0].clone();
+            for bi in 0..len(self.buckets) {
+                if self.buckets[bi].key == first {
+                    for idx in self.buckets[bi].indices { candidates.push(idx); }
+                    break;
+                }
+            }
+        }
+        for idx in self.dynamic_indices { candidates.push(idx); }
+
+        mut allowed: Vec[String] = Vec.new();
+        for idx in candidates {
+            entry_method = self.entries[idx].method.clone();
+            mut names: Vec[String] = Vec.new();
+            mut vals: Vec[String] = Vec.new();
+            if match_pat(&self.entries[idx].segments, actual, &mut names, &mut vals) {
+                if entry_method == method || (method == "HEAD" && entry_method == "GET") {
+                    return LookupResult {
+                        status: LookupStatus.Matched,
+                        entry_id: self.entries[idx].id,
+                        captured_names: names,
+                        captured_values: vals,
+                        allow_header: String.new(),
+                    };
+                }
+                add_unique_method(&mut allowed, &entry_method);
+                if entry_method == "GET" { add_unique_method(&mut allowed, "HEAD"); }
+            }
+        }
+        if len(allowed) > 0 {
+            add_unique_method(&mut allowed, "OPTIONS");
+            return LookupResult {
+                status: LookupStatus.MethodNotAllowed,
+                entry_id: -1,
+                captured_names: Vec.new(),
+                captured_values: Vec.new(),
+                allow_header: build_allow(&allowed),
+            };
+        }
+        return LookupResult {
+            status: LookupStatus.NotFound,
+            entry_id: -1,
+            captured_names: Vec.new(),
+            captured_values: Vec.new(),
+            allow_header: String.new(),
+        };
+    }
+
+    func infos(&self) -> Vec[RouteInfo] {
+        mut out: Vec[RouteInfo] = Vec.new();
+        for e in self.entries {
+            out.push(RouteInfo { method: e.method.clone(), pattern: e.pattern.clone() });
+        }
+        return out;
+    }
+}

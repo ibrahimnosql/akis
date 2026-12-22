@@ -1,0 +1,31 @@
+// Stateless multi-worker Akis benchmark server (uses src.workers safely).
+import std.json;
+import src.akis;
+import src.workers;
+
+func ping(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(200, "OK", "{\"ok\":true,\"framework\":\"akis\"}");
+}
+
+func user_by_id(ctx: &akis.Ctx) -> akis.Res {
+    id = ctx.param("id").unwrap_or(String.from("0"));
+    return akis.json_res(200, "OK", f"{{\"id\":{json.quote(&id)},\"ok\":true}}");
+}
+
+func main() {
+    mut port_file = String.new();
+    mut worker_count = 4;
+    mut max_per_worker = 0;
+    if arg_count() > 1 { port_file = arg(1); }
+    if arg_count() > 2 {
+        if let Some(w) = parse_int(arg(2)) { worker_count = max(1, w); }
+    }
+    if arg_count() > 3 {
+        if let Some(m) = parse_int(arg(3)) { max_per_worker = m; }
+    }
+
+    mut app = akis.new();
+    app.get("/ping", ping);
+    app.get("/users/:id", user_by_id);
+    workers.serve(&app, "127.0.0.1", u16(0), worker_count, &port_file, max_per_worker).unwrap();
+}

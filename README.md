@@ -1,11 +1,36 @@
 # Akis
 
-**Akis** (*flow* in Turkish) is a Crystal **Kemal** / Python **Flask**-style native web framework written in [Nili](https://github.com/ibrahimnosql/nili). Zero external `curl`, zero C glue — built directly on `std.net`, `std.tls`, `std.http`, `std.json`, and `std.text`.
+**Akis** (*flow* in Turkish) is a modular, Crystal **Kemal** / Python **Flask**-style native web framework written in [Nili](https://github.com/ibrahimnosql/nili). Zero external `curl`, zero C glue — built directly on `std.net`, `std.tls`, `std.http`, `std.json`, `std.thread`, and `std.text`.
+
+![Akis Notes — Live SSR Dashboard](assets/akis-ssr-app.png)
+
+## Highlights
+
+- **Segment-indexed fast router** (`src/router.nili`): buckets routes by static first path segment with `:param`, `*wildcard`, automatic `HEAD` fallback (preserving exact `Content-Length`), RFC 9110 `405 Method Not Allowed` with `Allow`, and automatic `OPTIONS` `204` preflight.
+- **HTML template engine** (`src/template.nili`): auto-escaped `{{key}}`, raw `{{{key}}}`, `{% if key %}...{% else %}...{% endif %}`, and layout composition (`render_layout`).
+- **Signed cookie sessions** (`src/session.nili`): pure-Nili FIPS 180-4 **SHA-256** and **HMAC-SHA256** with constant-time signature verification and hardened `Set-Cookie` builder (`HttpOnly`, `Secure`, `SameSite`).
+- **Production middleware & realtime** (`src/middleware.nili`): CORS, security headers, stateless `X-Request-Id`, weak FNV-1a `ETag` + `304 Not Modified`, Bearer token parsing, request logger, fixed-window rate limiting (`429`), chunked streaming, **Server-Sent Events (SSE)**, and **RFC 6455 WebSockets**.
+- **Native HTTP/1.1 Keep-Alive & HTTPS**: connection reuse across sequential requests, strict header/body/timeout limits via `http.request_reader()`, and native TLS serving via `app.listen_tls` / `app.listen_tls_n`.
+- **Safe multi-threaded worker pool** (`src/workers.nili`): opt-in `workers.serve(...)` powered by `std.thread.each` — Nili's compiler statically proves route handlers do not share mutable global state across threads.
+- **Confined static file serving** (`src/static_files.nili`): Linux `openat2` confines reads beneath the mount root without following symlinks (regular files up to 8 MiB, Linux 5.6+).
+
+## Observed Local Benchmarks (Linux x86-64 loopback, `-O3`)
+
+| Configuration | Requests | Total Time | Throughput | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Akis (`4 workers`, 8 conns, `/ping`)** | 4,000 | **97.1 ms** | **41,201 req/s** | 0.08 ms | 0.17 ms | 0.27 ms |
+| **Akis (`4 workers`, 8 conns, `/users/42`)** | 4,000 | **97.1 ms** | **41,178 req/s** | 0.08 ms | 0.16 ms | 0.31 ms |
+| **Akis (`1 worker`, 4 conns, `/ping`)** | 4,000 | 106.9 ms | 37,419 req/s | 0.02 ms | 0.03 ms | 0.10 ms |
+
+*(Loopback HTTP/1.1 Keep-Alive benchmark via `make bench`.)*
+
+![Akis Multi-Worker Benchmark](assets/akis-bench.png)
 
 ## Quickstart
 
 ```nili
 import src.akis;
+import src.workers;
 import std.json;
 
 func hello(ctx: &akis.Ctx) -> akis.Res {
@@ -17,37 +42,82 @@ func main() {
     mut app = akis.new();
     app.after(akis.mw_cors);
     app.after(akis.mw_security_headers);
+    app.after(akis.mw_etag);
+
     app.get("/hello/:name", hello);
-    app.listen("127.0.0.1", u16(8080)).unwrap();
+    app.set_prefix("/api/v1");
+    app.get("/ping", func(ctx: &akis.Ctx) -> akis.Res {
+        return akis.json_res(200, "OK", "{\"pong\":true}");
+    });
+    app.clear_prefix();
+
+    // Multi-threaded worker pool (stateless handlers):
+    workers.serve(&app, "127.0.0.1", u16(8080), 4, "", 0).unwrap();
+    // Or single-threaded / HTTPS:
+    // app.listen("127.0.0.1", u16(8080)).unwrap();
+    // app.listen_tls("127.0.0.1", u16(8443), "cert.pem", "key.pem").unwrap();
 }
 ```
 
-## Features
+## Test Suite
 
-- **Declarative routing**: `app.get`, `app.post`, `app.put`, `app.patch`, `app.delete`, `app.options`, `app.route`
-- **Route prefix groups**: `app.set_prefix("/api/v1")` / `app.clear_prefix()` to namespace related routes cleanly
-- **Dynamic params & wildcards**: `/hello/:name`, `/files/*path`
-- **Middleware**: `app.before(fn)` receives the canonical path and route params and can reject HTTP, static, streaming or WebSocket requests. `app.after(fn)` receives buffered responses, including rejections and custom 404s; streaming and upgrade handlers write their own headers.
-- **Rate limiting**: `akis.rate_limiter(max_req, window_ms)` fixed-window limiter with `limiter.allow()` and `akis.too_many_requests(message)` (`429` + `Retry-After: 1`)
-- **Rich `Ctx`**: `param`, `query`, `header`, `cookie`, `form` (URL-decoded `+`/`%XX`), `multipart()` (`multipart/form-data` file uploads returning `Result[Vec[FormPart], String]`), `body_str`, `json` (`std.json`)
-- **Rich `Res`**: `ok`, `text`, `html`, `json_res`, `redirect`, `no_content`, `bad_request`, `unauthorized`, `forbidden`, `not_found`, `too_many_requests`, `set_header`, `set_cookie`
-- **HTTP/1.1 Keep-Alive**: reuses TCP connections across sequential requests with `Connection: keep-alive` / `Connection: close` handling
-- **Native HTTPS server**: `app.listen_tls(host, port, cert_file, key_file)` and `app.listen_tls_n(...)` built directly on `std.tls`
-- **Static files**: `app.static_dir("/static", "public")`. The longest matching mount serves binary files and its root `index.html`. Linux `openat2` confines each open beneath the configured root without following symlinks. Only regular files up to 8 MiB are served; static mounts require Linux 5.6 or later.
-- **Chunked streaming & WebSockets**: `app.stream(...)` and `app.ws(...)` (RFC 6455)
-- **Custom 404 handler**: `app.on_not_found(fn)`
-
-## Run and test on Linux
+![Akis Test Suite](assets/akis-terminal.png)
 
 ```sh
-NILI=/path/to/nili/build/nili AKIS_DEMO_KEY=local-example-key sh examples/run.sh
-make test
-# or with a custom compiler path:
-make test NILI=/path/to/nili/build/nili
-# or directly:
-sh tests/test_akis.sh /path/to/nili/build/nili
+make test      # unit tests + full HTTP/TLS/SSR/worker-pool integration suite
+make bench     # multi-worker HTTP/1.1 Keep-Alive throughput & latency benchmark
+make examples  # compiles all 4 example apps with -O3 into build/
 ```
 
-The demo binds loopback on an ephemeral port. `AKIS_DEMO_KEY` is required only for the demo's `/admin` routes; an unset or empty key denies access. The server decodes URL segments once, rejects malformed targets with `400`, supports HTTP/1.1 Keep-Alive across sequential requests on a connection, and handles one connection at a time. Failed reads, writes, stream handlers and WebSocket handlers only close their current connection.
+## Architecture
 
-The demo's `/items` resource supports `GET` (list) and `POST` (create); `/items/:id` supports `GET`, `PUT` and `DELETE`. Create and update accept a JSON `name` string (nonblank, at most 200 UTF-8 bytes). Creation returns `201` with a `Location` header. Items are in memory and disappear when the demo exits. It also demonstrates `/api/v1/ping` (route group), `POST /upload` (`multipart/form-data`), `GET /limited` (fixed-window rate limiting), and optional TLS serving via cert/key arguments (`listen_tls_n`).
+```text
+akis/
+├── src/
+│   ├── akis.nili          # App, Ctx, Res, middleware pipeline, Keep-Alive & HTTPS server
+│   ├── router.nili        # Segment-indexed bucket router (HEAD, OPTIONS, 405 Allow)
+│   ├── middleware.nili    # FNV-1a ETag/304, Request-Id, Bearer, logger, SSE helpers
+│   ├── template.nili      # Auto-escaped HTML templates, conditionals, layout composition
+│   ├── session.nili       # Pure-Nili SHA-256 + HMAC-SHA256 signed cookies
+│   ├── static_files.nili  # Linux openat2-confined binary static file serving
+│   └── workers.nili       # Safe multi-threaded worker pool (std.thread.each)
+├── examples/
+│   ├── rest_api.nili      # Full REST CRUD, groups, multipart, rate limit, WS, stream, TLS
+│   ├── ssr_blog.nili      # Dark-mode SSR "Akis Notes" app (templates + HMAC cookies + CSS)
+│   ├── realtime_sse.nili  # Server-Sent Events (/events) + WebSocket (/ws)
+│   ├── bench_server.nili  # Stateless multi-worker benchmark server
+│   └── public/style.css   # Dashboard stylesheet
+├── docs/
+│   ├── routing.md
+│   ├── middleware.md
+│   └── templates-and-sessions.md
+├── tests/
+│   ├── request_targets.nili
+│   ├── test_modules.nili
+│   ├── http_pipeline.py
+│   ├── keep_alive.py
+│   ├── static_files.py
+│   ├── test_akis.sh
+│   └── bench_akis.sh
+└── assets/
+    ├── akis-ssr-app.png
+    ├── akis-bench.png
+    └── akis-terminal.png
+```
+
+## Documentation & Examples
+
+- [Routing Guide](docs/routing.md) — bucket indexing, `:param` / `*wildcard`, `HEAD`, `OPTIONS`, `405 Allow`
+- [Middleware, Auth & Realtime](docs/middleware.md) — `ETag`, `Request-Id`, `Bearer`, rate limiting, SSE, worker pool
+- [Templates & Signed Cookie Sessions](docs/templates-and-sessions.md) — SSR layouts, HTML escaping, HMAC-SHA256 cookies
+
+| Example | Description |
+| --- | --- |
+| [`examples/rest_api.nili`](examples/rest_api.nili) | REST CRUD (`/items`), route groups (`/api/v1/ping`), multipart uploads, rate limiter, streaming, WebSocket, HTTPS |
+| [`examples/ssr_blog.nili`](examples/ssr_blog.nili) | Full-stack SSR **Akis Notes** app with dark-mode UI, HMAC signed cookie login, HTML forms, and `/api/notes` |
+| [`examples/realtime_sse.nili`](examples/realtime_sse.nili) | Live Server-Sent Events (`/events`) + WebSocket echo (`/ws`) |
+| [`examples/bench_server.nili`](examples/bench_server.nili) | Stateless 4-worker server used by `make bench` |
+
+## License
+
+[MIT](LICENSE)

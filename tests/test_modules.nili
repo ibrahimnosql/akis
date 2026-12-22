@@ -1,0 +1,110 @@
+import src.template;
+import src.session;
+import src.router;
+import src.middleware;
+
+func test_template_escape_and_raw() {
+    mut ctx = template.new_ctx();
+    ctx.set("name", "<script>alert(1)</script>");
+    ctx.set("raw", "<b>ok</b>");
+    out = template.render("hi {{name}} {{{raw}}}", &ctx);
+    if out != "hi &lt;script&gt;alert(1)&lt;/script&gt; <b>ok</b>" { panic(out); }
+}
+
+func test_template_conditionals_and_layout() {
+    mut ctx = template.new_ctx();
+    ctx.set_bool("logged_in", true);
+    ctx.set("user", "ibrahim");
+    body = "{% if logged_in %}<span>{{user}}</span>{% else %}<span>guest</span>{% endif %}";
+    page = template.render_layout("<main>{{{content}}}</main>", body, &ctx);
+    if page != "<main><span>ibrahim</span></main>" { panic(page); }
+
+    ctx.set_bool("logged_in", false);
+    guest_page = template.render_layout("<main>{{{content}}}</main>", body, &ctx);
+    if guest_page != "<main><span>guest</span></main>" { panic(guest_page); }
+}
+
+func test_session_sha256_and_hmac() {
+    // NIST FIPS 180-4 test vector for "abc"
+    digest = session.sha256_hex("abc");
+    if digest != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { panic(digest); }
+
+    signed = session.sign_value("user=ibrahim", "super-secret");
+    verified = session.verify_value(&signed, "super-secret").unwrap();
+    if verified != "user=ibrahim" { panic(verified); }
+
+    // Tampered payload or wrong secret must fail.
+    match session.verify_value(&signed, "wrong-secret") {
+        Some(_) => { panic("wrong secret verified"); }
+        None => {}
+    }
+    tampered = f"user=admin{signed.slice(12, len(signed))}";
+    match session.verify_value(&tampered, "super-secret") {
+        Some(_) => { panic("tampered cookie verified"); }
+        None => {}
+    }
+    cookie = session.build_cookie("sid", &signed, 3600, true, true, "Lax");
+    if !cookie.contains("HttpOnly") || !cookie.contains("Secure") || !cookie.contains("SameSite=Lax") { panic(cookie); }
+}
+
+func test_router_buckets_head_and_405() {
+    mut table = router.new_table();
+    table.add(0, "GET", "/items");
+    table.add(1, "POST", "/items");
+    table.add(2, "GET", "/items/:id");
+    table.add(3, "GET", "/files/*path");
+
+    mut items_seg: Vec[String] = Vec.new();
+    items_seg.push(String.from("items"));
+
+    // HEAD falls back to GET /items
+    head_res = table.lookup("HEAD", &items_seg);
+    match head_res.status {
+        router.LookupStatus.Matched => { if head_res.entry_id != 0 { panic("expected GET /items"); } }
+        _ => { panic("expected HEAD match"); }
+    }
+
+    // DELETE /items returns MethodNotAllowed with Allow header
+    del_res = table.lookup("DELETE", &items_seg);
+    match del_res.status {
+        router.LookupStatus.MethodNotAllowed => {
+            if !del_res.allow_header.contains("GET") || !del_res.allow_header.contains("POST") || !del_res.allow_header.contains("OPTIONS") {
+                panic(del_res.allow_header);
+            }
+        }
+        _ => { panic("expected 405"); }
+    }
+
+    // Wildcard capture
+    mut file_seg: Vec[String] = Vec.new();
+    file_seg.push(String.from("files"));
+    file_seg.push(String.from("a"));
+    file_seg.push(String.from("b.txt"));
+    wres = table.lookup("GET", &file_seg);
+    match wres.status {
+        router.LookupStatus.Matched => {
+            if wres.captured_names[0] != "path" || wres.captured_values[0] != "a/b.txt" { panic(wres.captured_values[0]); }
+        }
+        _ => { panic("expected wildcard match"); }
+    }
+}
+
+func test_middleware_etag_bearer_and_req_id() {
+    mut body: Vec[u8] = Vec.new();
+    for b in "hello-akis".bytes() { body.push(b); }
+    tag = middleware.etag_value(&body);
+    if !tag.starts_with("W/\"10-") { panic(tag); }
+    if !middleware.etag_matches(&tag, &tag) { panic("etag should match itself"); }
+    if !middleware.etag_matches("W/\"0-0\", *", &tag) { panic("wildcard should match"); }
+    if middleware.etag_matches("W/\"999-abc\"", &tag) { panic("mismatched etag"); }
+
+    tok = middleware.extract_bearer("Bearer tok_12345").unwrap();
+    if tok != "tok_12345" { panic(tok); }
+    match middleware.extract_bearer("Basic abc") {
+        Some(_) => { panic("Basic should not match Bearer"); }
+        None => {}
+    }
+
+    rid = middleware.make_request_id_for("GET", "/health");
+    if !rid.starts_with("akis-") { panic(rid); }
+}

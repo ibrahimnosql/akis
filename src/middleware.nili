@@ -1,0 +1,110 @@
+// Akis production middleware utilities & Server-Sent Events (SSE) helpers.
+import std.net;
+import std.http;
+import std.os;
+
+pub func fnv1a_64(data: &Vec[u8]) -> u64 {
+    // Overflow-safe 32-bit FNV-1a folded into a 64-bit value (max product < 2^56).
+    mut h1 = u64(0x811c9dc5);
+    mut h2 = u64(0x9e3779b9);
+    prime = u64(0x01000193);
+    for b in data {
+        h1 = ((h1 ^ u64(b)) * prime) & u64(0xffffffff);
+        h2 = ((h2 ^ (u64(b) + u64(17))) * prime) & u64(0xffffffff);
+    }
+    return (h1 << u64(32)) | h2;
+}
+
+func u64_hex(v: u64) -> String {
+    hex = "0123456789abcdef";
+    hb = hex.bytes();
+    mut out = String.new();
+    mut started = false;
+    mut shift = 60;
+    while shift >= 0 {
+        nibble = int((v >> u64(shift)) & u64(0x0f));
+        if nibble != 0 || started || shift == 0 {
+            out.push_char(char(hb[nibble]));
+            started = true;
+        }
+        shift -= 4;
+    }
+    return out;
+}
+
+pub func etag_value(body: &Vec[u8]) -> String {
+    h = u64_hex(fnv1a_64(body));
+    return f"W/\"{len(body)}-{h}\"";
+}
+
+pub func etag_matches(if_none_match: str, etag: str) -> bool {
+    trimmed = if_none_match.trim();
+    if trimmed == "*" { return true; }
+    for part in trimmed.split(",") {
+        candidate = part.trim();
+        if candidate == etag || candidate == "*" { return true; }
+    }
+    return false;
+}
+
+pub func make_request_id(seq: int) -> String {
+    now = os.now_ms();
+    return f"akis-{u64_hex(u64(now))}-{seq}";
+}
+
+pub func make_request_id_for(method: str, path: str) -> String {
+    now = os.now_ms();
+    combined = f"{method}:{path}:{now}";
+    mut bytes: Vec[u8] = Vec.new();
+    for b in combined.bytes() { bytes.push(b); }
+    tag = u64_hex(fnv1a_64(&bytes));
+    return f"akis-{u64_hex(u64(now))}-{tag}";
+}
+
+pub func extract_bearer(auth_header: str) -> Option[String] {
+    trimmed = auth_header.trim();
+    if len(trimmed) < 8 { return None; }
+    prefix = trimmed.slice(0, 7);
+    pb = prefix.bytes();
+    target = "bearer ".bytes();
+    for i in 0..7 {
+        mut c = pb[i];
+        if c >= u8('A') && c <= u8('Z') { c = c + u8(32); }
+        if c != target[i] { return None; }
+    }
+    token = trimmed.slice(7, len(trimmed)).trim();
+    if token == "" { return None; }
+    return Some(token);
+}
+
+pub func log_request(method: str, path: str, status: int, duration_ms: int) {
+    print(f"[{method}] {path} -> {status} ({duration_ms}ms)");
+}
+
+func str_bytes(s: str) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for b in s.bytes() { out.push(b); }
+    return out;
+}
+
+pub func sse_start(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Content-Type"), value: String.from("text/event-stream; charset=utf-8") });
+    headers.push(http.Header { name: String.from("Cache-Control"), value: String.from("no-cache") });
+    headers.push(http.Header { name: String.from("Connection"), value: String.from("keep-alive") });
+    headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from("Akis") });
+    return http.write_chunked_start(stream, 200, "OK", &headers, timeout_ms);
+}
+
+pub func sse_event(stream: &net.TcpStream, event_name: str, data: str, timeout_ms: i32) -> Result[int, String] {
+    mut frame = String.new();
+    if event_name != "" {
+        frame.push(f"event: {event_name}\n");
+    }
+    for line in data.split("\n") {
+        frame.push(f"data: {line}\n");
+    }
+    frame.push("\n");
+    bytes = str_bytes(&frame);
+    return http.write_chunk(stream, &bytes, timeout_ms);
+}

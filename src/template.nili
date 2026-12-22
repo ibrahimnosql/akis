@@ -1,0 +1,206 @@
+// Akis HTML Template Engine.
+// Supports {{key}} (HTML-escaped), {{{key}}} (raw), {% if key %}...{% else %}...{% endif %},
+// and layout composition via render_layout.
+import std.text;
+
+pub struct TemplateVar {
+    key: String,
+    value: String,
+    truthy: bool,
+}
+
+pub struct TemplateCtx {
+    vars: Vec[TemplateVar],
+}
+
+pub func new_ctx() -> TemplateCtx {
+    return TemplateCtx { vars: Vec.new() };
+}
+
+impl TemplateCtx {
+    func set(mut self, key: str, value: str) {
+        truthy = value != "" && value != "0" && value != "false";
+        for i in 0..len(self.vars) {
+            if self.vars[i].key == key {
+                self.vars[i].value = String.from(value);
+                self.vars[i].truthy = truthy;
+                return;
+            }
+        }
+        self.vars.push(TemplateVar { key: String.from(key), value: String.from(value), truthy: truthy });
+    }
+
+    func set_bool(mut self, key: str, flag: bool) {
+        val = if flag { "true" } else { "false" };
+        for i in 0..len(self.vars) {
+            if self.vars[i].key == key {
+                self.vars[i].value = String.from(val);
+                self.vars[i].truthy = flag;
+                return;
+            }
+        }
+        self.vars.push(TemplateVar { key: String.from(key), value: String.from(val), truthy: flag });
+    }
+
+    func get(&self, key: str) -> Option[String] {
+        for v in self.vars {
+            if v.key == key { return Some(v.value.clone()); }
+        }
+        return None;
+    }
+
+    func is_truthy(&self, key: str) -> bool {
+        for v in self.vars {
+            if v.key == key { return v.truthy; }
+        }
+        return false;
+    }
+}
+
+pub func escape_html(raw: str) -> String {
+    mut out = String.new();
+    for b in raw.bytes() {
+        if b == u8('&') { out.push("&amp;"); }
+        else if b == u8('<') { out.push("&lt;"); }
+        else if b == u8('>') { out.push("&gt;"); }
+        else if b == u8('"') { out.push("&quot;"); }
+        else if b == u8('\'') { out.push("&#39;"); }
+        else { out.push_char(char(b)); }
+    }
+    return out;
+}
+
+func render_vars(tpl: str, ctx: &TemplateCtx) -> String {
+    mut out = String.new();
+    mut pos = 0;
+    total = len(tpl);
+    while pos < total {
+        rest = tpl.slice(pos, total);
+        match rest.find("{{{") {
+            Some(raw_rel) => {
+                // Check if an escaped {{ appears earlier than {{{
+                mut use_raw = true;
+                match rest.find("{{") {
+                    Some(esc_rel) => {
+                        if esc_rel < raw_rel { use_raw = false; }
+                    }
+                    None => {}
+                }
+                if use_raw {
+                    out.push(rest.slice(0, raw_rel));
+                    after_open = rest.slice(raw_rel + 3, len(rest));
+                    match after_open.find("}}}") {
+                        Some(close_rel) => {
+                            key = after_open.slice(0, close_rel).trim();
+                            if let Some(val) = ctx.get(&key) {
+                                out.push(&val);
+                            }
+                            pos += raw_rel + 3 + close_rel + 3;
+                        }
+                        None => {
+                            out.push("{{{");
+                            pos += raw_rel + 3;
+                        }
+                    }
+                    continue;
+                }
+            }
+            None => {}
+        }
+        match rest.find("{{") {
+            Some(open_rel) => {
+                out.push(rest.slice(0, open_rel));
+                after_open = rest.slice(open_rel + 2, len(rest));
+                match after_open.find("}}") {
+                    Some(close_rel) => {
+                        key = after_open.slice(0, close_rel).trim();
+                        if let Some(val) = ctx.get(&key) {
+                            escaped = escape_html(&val);
+                            out.push(&escaped);
+                        }
+                        pos += open_rel + 2 + close_rel + 2;
+                    }
+                    None => {
+                        out.push("{{");
+                        pos += open_rel + 2;
+                    }
+                }
+            }
+            None => {
+                out.push(&rest);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+func render_conditionals(tpl: str, ctx: &TemplateCtx) -> String {
+    mut out = String.new();
+    mut pos = 0;
+    total = len(tpl);
+    while pos < total {
+        rest = tpl.slice(pos, total);
+        match rest.find("{% if ") {
+            Some(if_rel) => {
+                out.push(rest.slice(0, if_rel));
+                after_if = rest.slice(if_rel + 6, len(rest));
+                match after_if.find(" %}") {
+                    Some(tag_end) => {
+                        cond_key = after_if.slice(0, tag_end).trim();
+                        body_start = if_rel + 6 + tag_end + 3;
+                        body_rest = rest.slice(body_start, len(rest));
+                        match body_rest.find("{% endif %}") {
+                            Some(end_rel) => {
+                                inner = body_rest.slice(0, end_rel);
+                                mut truth_branch = inner.clone();
+                                mut false_branch = String.new();
+                                match inner.find("{% else %}") {
+                                    Some(else_rel) => {
+                                        truth_branch = inner.slice(0, else_rel);
+                                        false_branch = inner.slice(else_rel + 10, len(inner));
+                                    }
+                                    None => {}
+                                }
+                                if ctx.is_truthy(&cond_key) {
+                                    out.push(&truth_branch);
+                                } else {
+                                    out.push(&false_branch);
+                                }
+                                pos += body_start + end_rel + 11;
+                            }
+                            None => {
+                                out.push(rest.slice(if_rel, len(rest)));
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        out.push(rest.slice(if_rel, len(rest)));
+                        break;
+                    }
+                }
+            }
+            None => {
+                out.push(&rest);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+pub func render(tpl: str, ctx: &TemplateCtx) -> String {
+    with_conds = render_conditionals(tpl, ctx);
+    return render_vars(&with_conds, ctx);
+}
+
+pub func render_layout(layout: str, body: str, ctx: &TemplateCtx) -> String {
+    rendered_body = render(body, ctx);
+    mut merged = TemplateCtx { vars: Vec.new() };
+    for v in ctx.vars {
+        merged.vars.push(TemplateVar { key: v.key.clone(), value: v.value.clone(), truthy: v.truthy });
+    }
+    merged.set("content", &rendered_body);
+    return render(layout, &merged);
+}

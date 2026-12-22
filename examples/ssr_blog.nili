@@ -1,0 +1,169 @@
+// Akis Notes — full-stack dark-mode SSR web app example.
+// Demonstrates:
+//   - src.template (layouts, auto-escaped {{var}}, raw {{{content}}}, {% if %})
+//   - src.session  (HMAC-SHA256 signed HttpOnly cookies)
+//   - src.static_files (CSS served safely under /static)
+//   - HTML forms + JSON API (/api/notes)
+//   - src.middleware (mw_etag, mw_request_id, mw_security_headers)
+import std.json;
+import std.os;
+import src.akis;
+import src.template;
+import src.session;
+
+struct Note {
+    id: int,
+    title: String,
+    body: String,
+    tag: String,
+    author: String,
+}
+
+mut notes: Vec[Note] = Vec.new();
+mut next_note_id = 1;
+
+func session_secret() -> str {
+    return "akis-local-demo-hmac-secret-2026";
+}
+
+func seed_notes() {
+    if len(notes) > 0 { return; }
+    notes.push(Note {
+        id: 1,
+        title: String.from("Zero-Dependency Native SSR"),
+        body: String.from("Templates render directly in Nili with automatic HTML escaping, layout composition, and conditional blocks."),
+        tag: String.from("template"),
+        author: String.from("ibrahim"),
+    });
+    notes.push(Note {
+        id: 2,
+        title: String.from("HMAC-SHA256 Signed Sessions"),
+        body: String.from("Cookies are signed in pure Nili using SHA-256 + HMAC-SHA256 and verified with constant-time comparison."),
+        tag: String.from("security"),
+        author: String.from("akis"),
+    });
+    notes.push(Note {
+        id: 3,
+        title: String.from("Segment-Indexed Fast Router"),
+        body: String.from("Static first segments bucket routes cleanly with RFC 9110 405 Allow headers, automatic HEAD, and OPTIONS preflight."),
+        tag: String.from("router"),
+        author: String.from("ibrahim"),
+    });
+    next_note_id = 4;
+}
+
+func current_user(ctx: &akis.Ctx) -> Option[String] {
+    match ctx.cookie("akis_session") {
+        Some(raw) => { return session.verify_value(&raw, session_secret()); }
+        None => { return None; }
+    }
+}
+
+func layout_html() -> str {
+    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{title}} — Akis Notes</title><link rel=\"stylesheet\" href=\"/static/style.css\"></head><body><div class=\"container\"><header class=\"nav\"><a class=\"brand\" href=\"/\"><div class=\"logo\">A</div><div><h1>Akis Notes</h1><span>Native Nili Web Framework · SSR + JSON</span></div></a><div class=\"nav-right\"><span class=\"pill ok dot\">HTTP/1.1 Keep-Alive</span>{% if logged_in %}<span class=\"pill\">Signed in: {{user}}</span><a class=\"btn btn-ghost\" href=\"/logout\">Sign out</a>{% else %}<span class=\"pill\">Guest session</span>{% endif %}</div></header>{{{content}}}</div></body></html>";
+}
+
+func render_notes_html() -> String {
+    mut out = String.new();
+    mut i = len(notes);
+    while i > 0 {
+        i -= 1;
+        t = template.escape_html(&notes[i].title);
+        b = template.escape_html(&notes[i].body);
+        tg = template.escape_html(&notes[i].tag);
+        au = template.escape_html(&notes[i].author);
+        out.push(f"<article class=\"note\"><div class=\"note-head\"><h4>{t}</h4><span class=\"tag\">{tg}</span></div><p>{b}</p><footer>#{notes[i].id} · by {au}</footer></article>");
+    }
+    return out;
+}
+
+func home_page(ctx: &akis.Ctx) -> akis.Res {
+    mut tctx = template.new_ctx();
+    tctx.set("title", "Dashboard");
+    tctx.set("count", f"{len(notes)}");
+    tctx.set("notes_html", render_notes_html());
+    match current_user(ctx) {
+        Some(u) => {
+            tctx.set_bool("logged_in", true);
+            tctx.set("user", &u);
+        }
+        None => {
+            tctx.set_bool("logged_in", false);
+            tctx.set("user", "guest");
+        }
+    }
+    body = "<section class=\"hero\"><div><h2>Build fast native apps in <em>Akis</em></h2><p>Crystal Kemal / Flask ergonomics compiled natively on Linux with std.net, std.tls, std.http, segment-indexed routing, HTML templates, and HMAC-SHA256 sessions.</p></div><div class=\"stats\"><div class=\"stat\"><strong>{{count}}</strong><span>Notes</span></div><div class=\"stat\"><strong>6</strong><span>Modules</span></div><div class=\"stat\"><strong>0</strong><span>External Deps</span></div></div></section><main class=\"grid\"><section class=\"card\"><h3>Recent Notes <span class=\"pill\">GET /api/notes</span></h3>{{{notes_html}}}</section><aside><section class=\"card\"><h3>Publish Note</h3><form method=\"post\" action=\"/notes\"><label for=\"title\">Title</label><input id=\"title\" type=\"text\" name=\"title\" placeholder=\"e.g. Deploy TLS server\" required><label for=\"tag\">Tag</label><select id=\"tag\" name=\"tag\"><option value=\"framework\">framework</option><option value=\"router\">router</option><option value=\"security\">security</option><option value=\"template\">template</option></select><label for=\"body\">Content</label><textarea id=\"body\" name=\"body\" placeholder=\"Write a quick note...\" required></textarea><button type=\"submit\">Publish note</button></form></section><section class=\"card\"><h3>Signed Cookie Session</h3>{% if logged_in %}<p style=\"font-size:13px;color:#c4d0e4\">Verified HMAC-SHA256 cookie active for <strong>{{user}}</strong>.</p>{% else %}<form method=\"post\" action=\"/login\"><label for=\"user\">Username</label><input id=\"user\" type=\"text\" name=\"user\" placeholder=\"ibrahim\" required><button type=\"submit\">Sign in with HMAC cookie</button></form>{% endif %}</section><section class=\"card\"><h3>Active Subsystems</h3><ul class=\"feature-list\"><li><span>Fast Router</span><code>src/router.nili</code></li><li><span>Template Engine</span><code>src/template.nili</code></li><li><span>HMAC Sessions</span><code>src/session.nili</code></li><li><span>Middleware + SSE</span><code>src/middleware.nili</code></li><li><span>Static openat2</span><code>src/static_files.nili</code></li><li><span>Worker Pool</span><code>src/workers.nili</code></li></ul></section></aside></main>";
+    page = template.render_layout(layout_html(), body, &tctx);
+    return akis.html(200, &page);
+}
+
+func create_note_form(ctx: &akis.Ctx) -> akis.Res {
+    title = ctx.form("title").unwrap_or(String.new()).trim();
+    body = ctx.form("body").unwrap_or(String.new()).trim();
+    tag = ctx.form("tag").unwrap_or(String.from("framework")).trim();
+    if title == "" || body == "" {
+        return akis.bad_request("title and body are required");
+    }
+    author = current_user(ctx).unwrap_or(String.from("guest"));
+    id = next_note_id;
+    next_note_id += 1;
+    notes.push(Note {
+        id: id,
+        title: title,
+        body: body,
+        tag: if tag == "" { String.from("framework") } else { tag },
+        author: author,
+    });
+    return akis.redirect("/");
+}
+
+func handle_login(ctx: &akis.Ctx) -> akis.Res {
+    user = ctx.form("user").unwrap_or(String.new()).trim();
+    if user == "" { return akis.bad_request("username is required"); }
+    signed = session.sign_value(&user, session_secret());
+    mut res = akis.redirect("/");
+    res.set_header("Set-Cookie", session.build_cookie("akis_session", &signed, 3600, true, false, "Lax"));
+    return res;
+}
+
+func handle_logout(ctx: &akis.Ctx) -> akis.Res {
+    mut res = akis.redirect("/");
+    res.set_header("Set-Cookie", session.build_cookie("akis_session", "", 0, true, false, "Lax"));
+    return res;
+}
+
+func api_notes(ctx: &akis.Ctx) -> akis.Res {
+    mut out = String.from("[");
+    for i in 0..len(notes) {
+        if i > 0 { out.push(","); }
+        out.push(f"{{\"id\":{notes[i].id},\"title\":{json.quote(&notes[i].title)},\"tag\":{json.quote(&notes[i].tag)},\"author\":{json.quote(&notes[i].author)}}}");
+    }
+    out.push("]");
+    return akis.json_res(200, "OK", out);
+}
+
+func main() {
+    seed_notes();
+    mut port_file = String.new();
+    mut max_requests = 0;
+    mut public_dir = String.from("examples/public");
+    if arg_count() > 1 { port_file = arg(1); }
+    if arg_count() > 2 {
+        if let Some(n) = parse_int(arg(2)) { max_requests = n; }
+    }
+    if arg_count() > 3 { public_dir = arg(3); }
+
+    mut app = akis.new();
+    app.after(akis.mw_security_headers);
+    app.after(akis.mw_request_id);
+    app.after(akis.mw_etag);
+
+    app.get("/", home_page);
+    app.post("/notes", create_note_form);
+    app.post("/login", handle_login);
+    app.get("/logout", handle_logout);
+    app.get("/api/notes", api_notes);
+    app.static_dir("/static", &public_dir);
+
+    app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
+}
