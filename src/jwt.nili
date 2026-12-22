@@ -1,0 +1,149 @@
+// Pure-Nili RFC 7519 HS256 JWT (JSON Web Token) module.
+// Built on src.session's SHA-256 + HMAC-SHA256 and constant-time comparison.
+import std.json;
+import std.text;
+import src.session;
+
+func str_to_bytes(s: str) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for b in s.bytes() { out.push(b); }
+    return out;
+}
+
+func hex_nibble(b: u8) -> int {
+    if b >= u8('0') && b <= u8('9') { return int(b - u8('0')); }
+    if b >= u8('a') && b <= u8('f') { return int(b - u8('a')) + 10; }
+    if b >= u8('A') && b <= u8('F') { return int(b - u8('A')) + 10; }
+    return -1;
+}
+
+func hex_to_bytes(hex: str) -> Result[Vec[u8], String] {
+    hb = hex.bytes();
+    if (len(hb) % 2) != 0 { return Err(String.from("invalid hex length")); }
+    mut out: Vec[u8] = Vec.new();
+    mut i = 0;
+    while i < len(hb) {
+        hi = hex_nibble(hb[i]);
+        lo = hex_nibble(hb[i + 1]);
+        if hi < 0 || lo < 0 { return Err(String.from("invalid hex digit")); }
+        out.push(u8((hi << 4) | lo));
+        i += 2;
+    }
+    return Ok(out);
+}
+
+pub func base64url_encode(data: &Vec[u8]) -> String {
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".bytes();
+    mut out = String.new();
+    n = len(data);
+    mut i = 0;
+    while i < n {
+        b0 = int(data[i]);
+        b1 = if i + 1 < n { int(data[i + 1]) } else { 0 };
+        b2 = if i + 2 < n { int(data[i + 2]) } else { 0 };
+        triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_char(char(alphabet[(triple >> 18) & 63]));
+        out.push_char(char(alphabet[(triple >> 12) & 63]));
+        if i + 1 < n {
+            out.push_char(char(alphabet[(triple >> 6) & 63]));
+        }
+        if i + 2 < n {
+            out.push_char(char(alphabet[triple & 63]));
+        }
+        i += 3;
+    }
+    return out;
+}
+
+func b64url_val(b: u8) -> int {
+    if b >= u8('A') && b <= u8('Z') { return int(b - u8('A')); }
+    if b >= u8('a') && b <= u8('z') { return int(b - u8('a')) + 26; }
+    if b >= u8('0') && b <= u8('9') { return int(b - u8('0')) + 52; }
+    if b == u8('-') { return 62; }
+    if b == u8('_') { return 63; }
+    return -1;
+}
+
+pub func base64url_decode(encoded: str) -> Result[Vec[u8], String] {
+    raw = encoded.bytes();
+    mut n = len(raw);
+    while n > 0 && raw[n - 1] == u8('=') { n -= 1; }
+    if (n % 4) == 1 { return Err(String.from("invalid base64url length")); }
+    mut out: Vec[u8] = Vec.new();
+    mut i = 0;
+    while i < n {
+        v0 = b64url_val(raw[i]);
+        v1 = if i + 1 < n { b64url_val(raw[i + 1]) } else { 0 };
+        if v0 < 0 || v1 < 0 { return Err(String.from("invalid base64url character")); }
+        out.push(u8(((v0 << 2) | (v1 >> 4)) & 255));
+        if i + 2 < n {
+            v2 = b64url_val(raw[i + 2]);
+            if v2 < 0 { return Err(String.from("invalid base64url character")); }
+            out.push(u8((((v1 & 15) << 4) | (v2 >> 2)) & 255));
+            if i + 3 < n {
+                v3 = b64url_val(raw[i + 3]);
+                if v3 < 0 { return Err(String.from("invalid base64url character")); }
+                out.push(u8((((v2 & 3) << 6) | v3) & 255));
+            }
+        }
+        i += 4;
+    }
+    return Ok(out);
+}
+
+func hmac_b64url(signing_input: str, secret: str) -> Result[String, String] {
+    hex = session.hmac_sha256_hex(secret, signing_input);
+    sig_bytes = hex_to_bytes(&hex)?;
+    return Ok(base64url_encode(&sig_bytes));
+}
+
+pub func sign_hs256(payload_json: str, secret: str) -> Result[String, String] {
+    header_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    hb = str_to_bytes(header_json);
+    pb = str_to_bytes(payload_json);
+    h_enc = base64url_encode(&hb);
+    p_enc = base64url_encode(&pb);
+    signing_input = f"{h_enc}.{p_enc}";
+    sig_enc = hmac_b64url(&signing_input, secret)?;
+    return Ok(f"{signing_input}.{sig_enc}");
+}
+
+pub func verify_hs256(token: str, secret: str, now_epoch_sec: int) -> Result[json.Json, String] {
+    parts = token.split(".");
+    if len(parts) != 3 { return Err(String.from("jwt must have 3 dot-separated segments")); }
+    h_enc = parts[0].clone();
+    p_enc = parts[1].clone();
+    sig_provided = parts[2].clone();
+
+    signing_input = f"{h_enc}.{p_enc}";
+    expected_sig = hmac_b64url(&signing_input, secret)?;
+    if !session.constant_time_eq(&sig_provided, &expected_sig) {
+        return Err(String.from("invalid JWT signature"));
+    }
+
+    h_bytes = base64url_decode(&h_enc)?;
+    h_str = text.from_bytes(&h_bytes)?;
+    h_doc = json.parse(&h_str)?;
+    alg = json.text_at(&h_doc, "alg").unwrap_or(String.new());
+    if alg != "HS256" {
+        return Err(String.from("unsupported JWT algorithm"));
+    }
+
+    p_bytes = base64url_decode(&p_enc)?;
+    p_str = text.from_bytes(&p_bytes)?;
+    payload = json.parse(&p_str)?;
+
+    if now_epoch_sec > 0 {
+        if let Some(exp) = json.int_at(&payload, "exp") {
+            if now_epoch_sec >= exp {
+                return Err(String.from("JWT token expired"));
+            }
+        }
+        if let Some(nbf) = json.int_at(&payload, "nbf") {
+            if now_epoch_sec < nbf {
+                return Err(String.from("JWT token not yet valid"));
+            }
+        }
+    }
+    return Ok(payload);
+}

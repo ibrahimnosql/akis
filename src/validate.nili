@@ -1,0 +1,125 @@
+// Declarative JSON request schema validator for Akis.
+import std.json;
+
+pub struct FieldError {
+    field: String,
+    message: String,
+}
+
+pub struct Validator {
+    errors: Vec[FieldError],
+}
+
+pub func new_validator() -> Validator {
+    return Validator { errors: Vec.new() };
+}
+
+func looks_like_email(s: str) -> bool {
+    if len(s) < 5 || s.contains(" ") { return false; }
+    match s.find("@") {
+        Some(at) => {
+            if at == 0 || at + 3 >= len(s) { return false; }
+            domain = s.slice(at + 1, len(s));
+            if domain.contains("@") || domain.starts_with(".") || domain.ends_with(".") { return false; }
+            return domain.contains(".");
+        }
+        None => { return false; }
+    }
+}
+
+impl Validator {
+    func add_error(mut self, field: str, message: str) {
+        self.errors.push(FieldError { field: String.from(field), message: String.from(message) });
+    }
+
+    func require_str(mut self, doc: &json.Json, field: str) -> String {
+        match json.text_at(doc, field) {
+            Some(v) => {
+                trimmed = v.trim();
+                if trimmed == "" {
+                    self.add_error(field, "must be a non-empty string");
+                    return String.new();
+                }
+                return v;
+            }
+            None => {
+                self.add_error(field, "is required and must be a string");
+                return String.new();
+            }
+        }
+    }
+
+    func min_len(mut self, doc: &json.Json, field: str, min_chars: int) {
+        if let Some(v) = json.text_at(doc, field) {
+            if len(v) < min_chars {
+                self.add_error(field, f"must be at least {min_chars} bytes");
+            }
+        }
+    }
+
+    func max_len(mut self, doc: &json.Json, field: str, max_chars: int) {
+        if let Some(v) = json.text_at(doc, field) {
+            if len(v) > max_chars {
+                self.add_error(field, f"must be at most {max_chars} bytes");
+            }
+        }
+    }
+
+    func require_email(mut self, doc: &json.Json, field: str) {
+        match json.text_at(doc, field) {
+            Some(v) => {
+                if !looks_like_email(v.trim()) {
+                    self.add_error(field, "must be a valid email address");
+                }
+            }
+            None => {
+                self.add_error(field, "is required and must be a valid email address");
+            }
+        }
+    }
+
+    func require_int_range(mut self, doc: &json.Json, field: str, min_val: int, max_val: int) {
+        match json.int_at(doc, field) {
+            Some(n) => {
+                if n < min_val || n > max_val {
+                    self.add_error(field, f"must be between {min_val} and {max_val}");
+                }
+            }
+            None => {
+                self.add_error(field, "is required and must be an integer");
+            }
+        }
+    }
+
+    func require_one_of(mut self, doc: &json.Json, field: str, allowed: &Vec[String]) {
+        match json.text_at(doc, field) {
+            Some(v) => {
+                for a in allowed {
+                    if a == v { return; }
+                }
+                self.add_error(field, "value is not in the allowed set");
+            }
+            None => {
+                self.add_error(field, "is required and must be a string");
+            }
+        }
+    }
+
+    func is_valid(&self) -> bool {
+        return len(self.errors) == 0;
+    }
+
+    func error_count(&self) -> int {
+        return len(self.errors);
+    }
+
+    func to_json_error(&self) -> String {
+        mut out = String.from("{\"error\":\"validation failed\",\"details\":[");
+        for i in 0..len(self.errors) {
+            if i > 0 { out.push(","); }
+            out.push(f"{{\"field\":{json.quote(&self.errors[i].field)},\"message\":{json.quote(&self.errors[i].message)}}}");
+        }
+        out.push("]}");
+        return out;
+    }
+}

@@ -1,0 +1,90 @@
+import std.json;
+import src.jwt;
+import src.validate;
+import src.openapi;
+
+func test_jwt_base64url_roundtrip() {
+    mut data: Vec[u8] = Vec.new();
+    for b in "akis-jwt-test!".bytes() { data.push(b); }
+    enc = jwt.base64url_encode(&data);
+    if enc.contains("=") || enc.contains("+") || enc.contains("/") { panic(enc); }
+    dec = jwt.base64url_decode(&enc).unwrap();
+    if len(dec) != len(data) { panic("decoded length mismatch"); }
+    for i in 0..len(data) {
+        if dec[i] != data[i] { panic("decoded byte mismatch"); }
+    }
+}
+
+func test_jwt_hs256_sign_verify_and_expiry() {
+    payload = "{\"sub\":\"ibrahim\",\"role\":\"admin\",\"exp\":2000000000,\"nbf\":1700000000}";
+    token = jwt.sign_hs256(payload, "akis-jwt-secret").unwrap();
+
+    // Valid token within window
+    doc = jwt.verify_hs256(&token, "akis-jwt-secret", 1800000000).unwrap();
+    if json.text_at(&doc, "sub").unwrap() != "ibrahim" { panic("wrong sub"); }
+    if json.text_at(&doc, "role").unwrap() != "admin" { panic("wrong role"); }
+
+    // Wrong secret must fail
+    match jwt.verify_hs256(&token, "wrong-secret", 1800000000) {
+        Ok(_) => { panic("wrong secret accepted"); }
+        Err(_) => {}
+    }
+
+    // Expired token must fail
+    match jwt.verify_hs256(&token, "akis-jwt-secret", 2000000001) {
+        Ok(_) => { panic("expired token accepted"); }
+        Err(_) => {}
+    }
+
+    // Not-yet-valid token must fail
+    match jwt.verify_hs256(&token, "akis-jwt-secret", 1600000000) {
+        Ok(_) => { panic("nbf token accepted early"); }
+        Err(_) => {}
+    }
+}
+
+func test_schema_validator() {
+    good_raw = "{\"name\":\"ibrahim\",\"email\":\"i@example.com\",\"age\":25,\"role\":\"admin\"}";
+    good = json.parse(good_raw).unwrap();
+    mut roles: Vec[String] = Vec.new();
+    roles.push(String.from("admin"));
+    roles.push(String.from("user"));
+
+    mut v1 = validate.new_validator();
+    v1.require_str(&good, "name");
+    v1.min_len(&good, "name", 3);
+    v1.max_len(&good, "name", 40);
+    v1.require_email(&good, "email");
+    v1.require_int_range(&good, "age", 18, 120);
+    v1.require_one_of(&good, "role", &roles);
+    if !v1.is_valid() { panic(v1.to_json_error()); }
+
+    bad_raw = "{\"name\":\"a\",\"email\":\"not-an-email\",\"age\":10,\"role\":\"guest\"}";
+    bad = json.parse(bad_raw).unwrap();
+    mut v2 = validate.new_validator();
+    v2.require_str(&bad, "name");
+    v2.min_len(&bad, "name", 3);
+    v2.require_email(&bad, "email");
+    v2.require_int_range(&bad, "age", 18, 120);
+    v2.require_one_of(&bad, "role", &roles);
+    if v2.is_valid() || v2.error_count() != 4 { panic(v2.to_json_error()); }
+    err_json = v2.to_json_error();
+    _parsed = json.parse(&err_json).unwrap();
+}
+
+func test_openapi_spec_and_html() {
+    mut spec = openapi.new_doc("Akis API", "1.0.0", "Demo REST service", "http://127.0.0.1:8080");
+    spec.add_route("GET", "/items", "List items", "items", 200);
+    spec.add_route("POST", "/items", "Create item", "items", 201);
+    spec.add_route("DELETE", "/items/{id}", "Delete item", "items", 200);
+
+    raw = spec.to_json();
+    doc = json.parse(&raw).unwrap();
+    if json.text_at(&doc, "openapi").unwrap() != "3.1.0" { panic(raw); }
+    if json.text_at(&doc, "info.title").unwrap() != "Akis API" { panic(raw); }
+
+    html = spec.docs_html("/openapi.json");
+    if !html.contains("List items") || !html.contains("/openapi.json") || !html.contains("m-delete") {
+        panic(html);
+    }
+}

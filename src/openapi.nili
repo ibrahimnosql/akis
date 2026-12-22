@@ -1,0 +1,113 @@
+// Native OpenAPI 3.1 JSON specification generator & dark-mode API explorer HTML for Akis.
+import std.json;
+
+pub struct ApiOperation {
+    method: String,
+    path: String,
+    summary: String,
+    tag: String,
+    status_code: int,
+}
+
+pub struct OpenApiDoc {
+    title: String,
+    version: String,
+    description: String,
+    server_url: String,
+    ops: Vec[ApiOperation],
+}
+
+pub func new_doc(title: str, version: str, description: str, server_url: str) -> OpenApiDoc {
+    return OpenApiDoc {
+        title: String.from(title),
+        version: String.from(version),
+        description: String.from(description),
+        server_url: String.from(server_url),
+        ops: Vec.new(),
+    };
+}
+
+func lower_ascii(s: str) -> String {
+    mut out = String.new();
+    for b in s.bytes() {
+        if b >= u8('A') && b <= u8('Z') { out.push_char(char(b + u8(32))); }
+        else { out.push_char(char(b)); }
+    }
+    return out;
+}
+
+func html_escape(s: str) -> String {
+    mut out = String.new();
+    for b in s.bytes() {
+        if b == u8('&') { out.push("&amp;"); }
+        else if b == u8('<') { out.push("&lt;"); }
+        else if b == u8('>') { out.push("&gt;"); }
+        else if b == u8('"') { out.push("&quot;"); }
+        else { out.push_char(char(b)); }
+    }
+    return out;
+}
+
+impl OpenApiDoc {
+    func add_route(mut self, method: str, path: str, summary: str, tag: str, status_code: int) {
+        self.ops.push(ApiOperation {
+            method: lower_ascii(method),
+            path: String.from(path),
+            summary: String.from(summary),
+            tag: String.from(tag),
+            status_code: status_code,
+        });
+    }
+
+    func to_json(&self) -> String {
+        mut out = String.from("{\"openapi\":\"3.1.0\",\"info\":{");
+        out.push(f"\"title\":{json.quote(&self.title)},\"version\":{json.quote(&self.version)},\"description\":{json.quote(&self.description)}");
+        out.push("},\"servers\":[{\"url\":");
+        out.push(json.quote(&self.server_url));
+        out.push("}],\"paths\":{");
+
+        mut emitted_paths: Vec[String] = Vec.new();
+        mut first_path = true;
+        for i in 0..len(self.ops) {
+            cur_path = self.ops[i].path.clone();
+            mut seen = false;
+            for ep in emitted_paths {
+                if ep == cur_path { seen = true; break; }
+            }
+            if seen { continue; }
+            emitted_paths.push(cur_path.clone());
+
+            if !first_path { out.push(","); }
+            first_path = false;
+            out.push(f"{json.quote(&cur_path)}:{{");
+
+            mut first_op = true;
+            for j in 0..len(self.ops) {
+                if self.ops[j].path != cur_path { continue; }
+                if !first_op { out.push(","); }
+                first_op = false;
+                code = self.ops[j].status_code;
+                out.push(f"{json.quote(&self.ops[j].method)}:{{\"summary\":{json.quote(&self.ops[j].summary)},\"tags\":[{json.quote(&self.ops[j].tag)}],\"responses\":{{\"{code}\":{{\"description\":\"Response\"}}}}}}");
+            }
+            out.push("}");
+        }
+        out.push("}}");
+        return out;
+    }
+
+    func docs_html(&self, spec_url: str) -> String {
+        t = html_escape(&self.title);
+        v = html_escape(&self.version);
+        d = html_escape(&self.description);
+        su = html_escape(spec_url);
+        mut rows = String.new();
+        for op in self.ops {
+            m = op.method.clone();
+            p = html_escape(&op.path);
+            s = html_escape(&op.summary);
+            tg = html_escape(&op.tag);
+            rows.push(f"<div class=\"op\"><span class=\"m m-{m}\">{m}</span><code class=\"p\">{p}</code><span class=\"s\">{s}</span><span class=\"tg\">{tg}</span></div>\n");
+        }
+        return f"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{t} — API Docs</title><style>body{{font-family:Inter,system-ui,sans-serif;background:#0b0f19;color:#e6edf7;margin:0;padding:36px 24px}}.wrap{{max-width:920px;margin:0 auto}}h1{{margin:0 0 6px;font-size:26px}}.sub{{color:#8ea0bd;margin-bottom:24px}}.op{{display:flex;align-items:center;gap:12px;background:#121826;border:1px solid #24324b;border-radius:10px;padding:12px 16px;margin-bottom:10px}}.m{{font-size:11px;font-weight:800;text-transform:uppercase;padding:3px 9px;border-radius:6px;min-width:58px;text-align:center}}.m-get{{background:rgba(56,189,248,.16);color:#38bdf8}}.m-post{{background:rgba(52,211,153,.16);color:#34d399}}.m-put,.m-patch{{background:rgba(251,191,36,.16);color:#fbbf24}}.m-delete{{background:rgba(248,113,113,.16);color:#f87171}}.p{{font-family:'JetBrains Mono',monospace;font-size:13.5px;color:#fff}}.s{{color:#c4d0e4;font-size:13px;flex:1}}.tg{{font-size:11px;color:#8ea0bd;border:1px solid #24324b;padding:2px 8px;border-radius:999px}}a{{color:#38bdf8}}</style></head><body><div class=\"wrap\"><h1>{t} <small style=\"color:#38bdf8;font-size:14px\">v{v}</small></h1><p class=\"sub\">{d} &middot; OpenAPI 3.1 JSON: <a href=\"{su}\">{su}</a></p>{rows}</div></body></html>";
+    }
+}
