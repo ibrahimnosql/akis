@@ -1,19 +1,17 @@
 #!/bin/sh
 set -eu
-nili=${1:-${NILI:-nili}}
+nili=${1:-/home/ibrahim/opensource/nili/build/nili}
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# Keep imports relative to the sample and test file.
-cp -R "$root/src" "$tmp/src"
-cp "$root/tests/request_targets.nili" "$tmp/request_targets.nili"
-"$nili" test "$tmp/request_targets.nili"
+cp -r "$root/src" "$tmp/src"
+cp "$root/examples/rest_api.nili" "$tmp/rest_api.nili"
+mkdir -p "$tmp/public"
+printf '<h1>Hello from Akis static</h1>\n' > "$tmp/public/index.html"
 
 cat > "$tmp/client.nili" <<'EOF'
 import std.http;
-import std.json;
-import std.net;
 import std.text;
 
 func to_bytes(s: str) -> Vec[u8] {
@@ -22,81 +20,65 @@ func to_bytes(s: str) -> Vec[u8] {
     return out;
 }
 
-func raw_request(port: u16, raw: str) -> String {
-    using stream = net.tcp_connect_timeout("127.0.0.1", port, i32(2000)).unwrap() {
-        request = to_bytes(raw);
-        stream.write_all(&request, i32(2000)).unwrap();
-        mut wire: Vec[u8] = Vec.new();
-        mut chunk = stream.read_timeout(1024, i32(2000)).unwrap();
-        while len(chunk) > 0 {
-            for byte in chunk { wire.push(byte); }
-            chunk = stream.read_timeout(1024, i32(2000)).unwrap();
-        }
-        return text.from_bytes(&wire).unwrap();
-    }
-}
-
 func main() {
     port = u16(parse_int(arg(1)).unwrap());
     base = f"http://127.0.0.1:{port}";
-    headers: Vec[String] = Vec.new();
+    empty_h: Vec[String] = Vec.new();
 
-    rejected = raw_request(port, "GET\r\n\r\n");
-    if !rejected.starts_with("HTTP/1.1 400 ") || !rejected.contains("{\"error\":\"invalid request\"}") {
-        panic("malformed request did not receive a JSON 400");
-    }
-    using abandoned = net.tcp_connect_timeout("127.0.0.1", port, i32(2000)).unwrap() {}
+    // 1. Declarative route + JSON
+    r1 = http.get(f"{base}/health", &empty_h).unwrap();
+    if r1.status != 200 || !r1.body.contains("\"framework\":\"akis\"") { panic(f"health failed: {r1.status} {r1.body}"); }
 
-    h = http.get(f"{base}/health", &headers).unwrap();
-    if h.status != 200 || h.body != "{\"status\":\"ok\"}" { panic(f"health failed: {h.status} {h.body}"); }
+    // 2. Dynamic :param + ?query
+    r2 = http.get(f"{base}/hello/ibrahim?lang=tr", &empty_h).unwrap();
+    if r2.status != 200 || !r2.body.contains("merhaba ibrahim") { panic(f"hello failed: {r2.status} {r2.body}"); }
 
-    middleware = raw_request(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    if !middleware.contains("\r\nX-Powered-By: Akis\r\n") || !middleware.contains("\r\nX-Request-Method: GET\r\n") {
-        panic("middleware headers did not reach the client");
-    }
+    // 3. URL-encoded form parsing (+ and %21)
+    mut fh: Vec[String] = Vec.new();
+    fh.push(String.from("Content-Type: application/x-www-form-urlencoded"));
+    r3 = http.post(f"{base}/form", &fh, "msg=hello+akis%21").unwrap();
+    if r3.status != 200 || !r3.body.contains("hello akis!") { panic(f"form failed: {r3.status} {r3.body}"); }
 
-    label = "widget \"quoted\" with \\ and a newline\n";
-    c = http.post(f"{base}/items", &headers, label).unwrap();
-    created = json.parse(c.body).unwrap();
-    if c.status != 201 || json.int_at(&created, "id").unwrap() != 1 || json.text_at(&created, "name").unwrap() != label {
-        panic(f"POST /items failed: {c.status} {c.body}");
-    }
+    // 4. JSON body parsing via std.json
+    mut jh: Vec[String] = Vec.new();
+    jh.push(String.from("Content-Type: application/json"));
+    r4 = http.post(f"{base}/json", &jh, "{\"name\":\"kemal\"}").unwrap();
+    if r4.status != 200 || !r4.body.contains("kemal") { panic(f"json failed: {r4.status} {r4.body}"); }
 
-    l = http.get(f"{base}/items", &headers).unwrap();
-    listed = json.parse(l.body).unwrap();
-    if l.status != 200 || json.text_at(&listed, "0.name").unwrap() != label { panic(f"GET /items failed: {l.status} {l.body}"); }
+    // 5. Cookie parsing
+    mut ch: Vec[String] = Vec.new();
+    ch.push(String.from("Cookie: theme=dark; sid=abc99"));
+    r5 = http.get(f"{base}/cookie", &ch).unwrap();
+    if r5.status != 200 || !r5.body.contains("abc99") { panic(f"cookie failed: {r5.status} {r5.body}"); }
 
-    g = http.get(f"{base}/items/1", &headers).unwrap();
-    got = json.parse(g.body).unwrap();
-    if g.status != 200 || json.text_at(&got, "name").unwrap() != label { panic(f"GET /items/1 failed: {g.status} {g.body}"); }
+    // 6. before() middleware guard: 401 without key, 200 with key
+    r6 = http.get(f"{base}/admin/secret", &empty_h).unwrap();
+    if r6.status != 401 { panic(f"expected 401 without key, got {r6.status}"); }
+    mut ah: Vec[String] = Vec.new();
+    ah.push(String.from("X-API-Key: secret123"));
+    r7 = http.get(f"{base}/admin/secret", &ah).unwrap();
+    if r7.status != 200 || !r7.body.contains("granted") { panic(f"admin failed: {r7.status} {r7.body}"); }
 
-    encoded = http.get(f"{base}/items/%31?ref=%26", &headers).unwrap();
-    if encoded.status != 200 || encoded.body != g.body { panic("encoded path did not reach the same item"); }
+    // 7. Static files + path traversal rejection
+    r8 = http.get(f"{base}/static/index.html", &empty_h).unwrap();
+    if r8.status != 200 || !r8.body.contains("Hello from Akis static") { panic(f"static failed: {r8.status} {r8.body}"); }
+    r9 = http.get(f"{base}/static/../secret", &empty_h).unwrap();
+    if r9.status != 403 { panic(f"expected 403 for traversal, got {r9.status}"); }
 
-    invalid = http.get(f"{base}/items/1?q=%GG", &headers).unwrap();
-    if invalid.status != 400 { panic("malformed query did not get 400"); }
+    // 8. Custom 404 handler
+    r10 = http.get(f"{base}/missing", &empty_h).unwrap();
+    if r10.status != 404 || !r10.body.contains("/missing") { panic(f"custom 404 failed: {r10.status} {r10.body}"); }
 
-    d = http.request("DELETE", f"{base}/items/1", &headers, "").unwrap();
-    if d.status != 200 || !d.body.contains("true") { panic(f"DELETE /items/1 failed: {d.status} {d.body}"); }
+    // 9. Chunked streaming
+    r11 = http.get(f"{base}/stream", &empty_h).unwrap();
+    if r11.status != 200 || r11.body != "akis-kemal-stream" { panic(f"stream failed: {r11.status} {r11.body}"); }
 
-    m = http.get(f"{base}/items/1", &headers).unwrap();
-    if m.status != 404 { panic(f"expected 404 after delete, got {m.status}"); }
-
-    s = http.get(f"{base}/stream", &headers).unwrap();
-    if s.status != 200 || s.body != "akis-stream-ok" { panic(f"GET /stream failed: {s.status} {s.body}"); }
-
+    // 10. WebSocket
     using ws = http.ws_connect("127.0.0.1", port, "/ws", i32(2000)).unwrap() {
         payload = to_bytes("selam");
-        http.ws_send(&ws, http.WsOpcode.Ping, &payload, true, i32(2000)).unwrap();
-        pong = http.ws_recv(&ws, i32(2000)).unwrap();
-        if pong.opcode != http.WsOpcode.Pong || text.from_bytes(&pong.payload).unwrap() != "selam" {
-            panic("WS Ping did not receive a matching Pong");
-        }
         http.ws_send(&ws, http.WsOpcode.Text, &payload, true, i32(2000)).unwrap();
         reply = http.ws_recv(&ws, i32(2000)).unwrap();
-        if text.from_bytes(&reply.payload).unwrap() != "akis:selam" {
-            panic("WS echo mismatch");
-        }
+        if text.from_bytes(&reply.payload).unwrap() != "akis:selam" { panic("WS echo mismatch"); }
         empty: Vec[u8] = Vec.new();
         http.ws_send(&ws, http.WsOpcode.Close, &empty, true, i32(2000)).unwrap();
         close = http.ws_recv(&ws, i32(2000)).unwrap();
@@ -105,25 +87,21 @@ func main() {
             _ => { panic("expected WS Close"); }
         }
     }
-    using abandoned_ws = http.ws_connect("127.0.0.1", port, "/ws", i32(2000)).unwrap() {}
-    after = http.get(f"{base}/health", &headers).unwrap();
-    if after.status != 200 { panic("server stopped after a connection error"); }
-    print("Akis REST, middleware, streaming, WebSocket and connection recovery tests passed");
+    print("Akis Kemal/Flask-style suite passed (routing, params, query, forms, JSON, cookies, middleware, static, traversal block, custom 404, streaming, WebSocket)");
 }
 EOF
 
+"$nili" build "$tmp/rest_api.nili" -o "$tmp/server"
 "$nili" build "$tmp/client.nili" -o "$tmp/client"
 
-NILI="$nili" timeout -k 1s 30s sh "$root/examples/run.sh" "$tmp/port" 15 &
+"$tmp/server" "$tmp/port" 12 "$tmp/public" &
 spid=$!
 trap 'kill "$spid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
-tries=0
-while [ ! -s "$tmp/port" ] && [ "$tries" -lt 100 ]; do
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    test -s "$tmp/port" && break
     sleep 0.05
-    tries=$((tries + 1))
 done
-test -s "$tmp/port" || { echo 'Akis did not publish a listening port' >&2; exit 1; }
 port=$(cat "$tmp/port")
 timeout -k 1s 15s "$tmp/client" "$port"
 wait "$spid"

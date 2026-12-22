@@ -1,32 +1,39 @@
 # Akis
 
-**Akis** (*flow* in Turkish) is a native web framework written in [Nili](https://github.com/ibrahimnosql/nili). Its Linux HTTP server uses Nili's `std.net` and `std.http`, without launching external processes to handle requests.
+**Akis** (*flow* in Turkish) is a Crystal **Kemal** / Python **Flask**-style native web framework written in [Nili](https://github.com/ibrahimnosql/nili). Zero external `curl`, zero C glue — built directly on `std.net`, `std.http`, `std.json`, and `std.text`.
+
+## Quickstart
+
+```nili
+import src.akis;
+
+func hello(ctx: &akis.Ctx) -> akis.Res {
+    name = ctx.param("name").unwrap();
+    return akis.json_res(200, "OK", f"{{\"hello\":\"{name}\"}}");
+}
+
+func main() {
+    mut app = akis.new();
+    app.after(akis.mw_cors);
+    app.after(akis.mw_security_headers);
+    app.get("/hello/:name", hello);
+    app.listen("127.0.0.1", u16(8080)).unwrap();
+}
+```
 
 ## Features
 
-- Static, `:param`, and `*wildcard` route matching (`match_route`)
-- UTF-8 percent decoding for path segments and query parameters, with a typed request context (`Ctx`)
-- Response builders (`text`, `json`, `not_found`, `bad_request`) and `Res.set_header`
-- Middleware helpers (`apply_default_headers`)
-- Chunked HTTP/1.1 streaming (`stream_start`, `stream_chunk`, `stream_end`)
-- RFC 6455 WebSocket upgrade and frame helpers (`ws_upgrade`, `ws_send_text`, `ws_recv`)
-- `serve_one` owns each accepted connection and distinguishes listener, request and handler errors
+- **Declarative routing**: `app.get`, `app.post`, `app.put`, `app.patch`, `app.delete`, `app.options`, `app.route`
+- **Dynamic params & wildcards**: `/hello/:name`, `/files/*path`
+- **Before/After middleware pipeline**: `app.before(fn)` (short-circuit auth/guards), `app.after(fn)` (CORS, security headers, `X-Powered-By`)
+- **Rich `Ctx`**: `param`, `query`, `header`, `cookie`, `form` (URL-decoded `+`/`%XX`), `body_str`, `json` (`std.json`)
+- **Rich `Res`**: `ok`, `text`, `html`, `json_res`, `redirect`, `no_content`, `bad_request`, `unauthorized`, `forbidden`, `not_found`, `set_header`, `set_cookie`
+- **Static files**: `app.static_dir("/static", "public")` with MIME detection and `..` / `\0` / `\` traversal blocking
+- **Chunked streaming & WebSockets**: `app.stream(...)` and `app.ws(...)` (RFC 6455)
+- **Custom 404 handler**: `app.on_not_found(fn)`
 
-## Layout
-
-```
-src/akis.nili          # Core framework library
-examples/rest_api.nili # REST/CRUD + middleware + streaming + WebSocket example
-tests/test_akis.sh     # End-to-end loopback integration test suite
-```
-
-Path matching accepts a single optional trailing slash. It rejects empty internal segments, dot segments, and encoded path separators rather than treating them as equivalent routes. Wildcards must be terminal. Query parsing decodes `%HH` and treats `+` as a space; path parameters keep literal `+`. `parse_query` and `make_ctx` return errors on malformed input. `Ctx.query` returns the first value for a repeated key.
-
-## Run on Linux
+## Test
 
 ```sh
-NILI=/path/to/nili/build/nili sh examples/run.sh
 sh tests/test_akis.sh /path/to/nili/build/nili
 ```
-
-The sample binds `127.0.0.1` on an ephemeral port and prints the URL. It handles one connection at a time. Malformed requests get JSON `400`; a disconnect or handler error closes only that connection. The sample is for local development, not a hardened deployment.

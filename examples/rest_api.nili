@@ -1,142 +1,142 @@
-// Akis REST/CRUD, middleware, chunked streaming, and WebSocket example.
+// Akis Kemal/Flask-style example application:
+//   declarative routes, before/after middleware, params, query strings,
+//   forms, JSON, cookies, static files, chunked streaming, WebSocket & custom 404.
 import std.net;
 import std.http;
-import std.text;
 import std.json;
-import std.os;
+import std.text;
 import src.akis;
 
-struct Item {
-    id: int,
-    name: String,
-    active: bool,
-}
-
-struct Store {
-    items: Vec[Item],
-    next_id: int,
-}
-
-func item_json(id: int, name: str) -> String {
-    return f"{{\"id\":{id},\"name\":{json.quote(name)}}}";
-}
-
-func items_json(items: &Vec[Item]) -> String {
-    mut out = String.from("[");
-    mut first = true;
-    for item in items {
-        if !item.active { continue; }
-        if !first { out.push(","); }
-        first = false;
-        out.push(item_json(item.id, item.name));
+func require_admin_key(ctx: &akis.Ctx) -> Option[akis.Res] {
+    if ctx.path().starts_with("/admin") {
+        match ctx.header("x-api-key") {
+            Some(key) => {
+                if key == "secret123" { return None; }
+            }
+            None => {}
+        }
+        return Some(akis.unauthorized("missing or invalid X-API-Key"));
     }
-    out.push("]");
-    return out;
+    return None;
 }
 
-func item_response(req: http.Request, params: Vec[akis.Param], store: &mut Store) -> akis.Res {
-    if let Ok(ctx) = akis.make_ctx(req, params) {
-        if let Some(id) = ctx.param("id") {
-            if let Some(wanted) = parse_int(id) {
-                for i in 0..len(store.items) {
-                    if !store.items[i].active || store.items[i].id != wanted { continue; }
-                    if ctx.req.method == "GET" {
-                        return akis.json(200, "OK", item_json(wanted, store.items[i].name));
+func health(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(200, "OK", "{\"status\":\"ok\",\"framework\":\"akis\"}");
+}
+
+func greet(ctx: &akis.Ctx) -> akis.Res {
+    name = ctx.param("name").unwrap();
+    mut greeting = String.from("hello");
+    match ctx.query("lang") {
+        Some(lang) => {
+            if lang == "tr" { greeting = String.from("merhaba"); }
+        }
+        None => {}
+    }
+    return akis.json_res(200, "OK", f"{{\"greeting\":\"{greeting} {name}\"}}");
+}
+
+func handle_form(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.form("msg") {
+        Some(msg) => { return akis.json_res(200, "OK", f"{{\"msg\":\"{msg}\"}}"); }
+        None => { return akis.bad_request("missing msg field"); }
+    }
+}
+
+func handle_json(ctx: &akis.Ctx) -> akis.Res {
+    match ctx.json() {
+        Ok(doc) => {
+            match json.text_at(&doc, "name") {
+                Some(name) => { return akis.json_res(200, "OK", f"{{\"hello\":\"{name}\"}}"); }
+                None => { return akis.bad_request("missing name field"); }
+            }
+        }
+        Err(err) => {
+            return akis.bad_request(&err);
+        }
+    }
+}
+
+func handle_cookie(ctx: &akis.Ctx) -> akis.Res {
+    mut sid = String.from("none");
+    match ctx.cookie("sid") {
+        Some(v) => { sid = v; }
+        None => {}
+    }
+    mut res = akis.json_res(200, "OK", f"{{\"sid\":\"{sid}\"}}");
+    res.set_cookie("seen", "1", "/", true);
+    return res;
+}
+
+func admin_secret(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(200, "OK", "{\"secret\":\"granted\"}");
+}
+
+func custom_404(ctx: &akis.Ctx) -> akis.Res {
+    return akis.json_res(404, "Not Found", f"{{\"error\":\"route not found\",\"path\":\"{ctx.path()}\"}}");
+}
+
+func stream_events(conn: &net.TcpStream, ctx: &akis.Ctx) {
+    akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(2000));
+    akis.stream_chunk(conn, "akis-", i32(2000));
+    akis.stream_chunk(conn, "kemal-", i32(2000));
+    akis.stream_chunk(conn, "stream", i32(2000));
+    akis.stream_end(conn, i32(2000));
+}
+
+func ws_echo(conn: &net.TcpStream, ctx: &akis.Ctx) {
+    while true {
+        match akis.ws_recv(conn, i32(3000)) {
+            Ok(msg) => {
+                match msg.opcode {
+                    http.WsOpcode.Close => {
+                        empty: Vec[u8] = Vec.new();
+                        http.ws_send(conn, http.WsOpcode.Close, &empty, false, i32(2000));
+                        break;
                     }
-                    if ctx.req.method == "DELETE" {
-                        store.items[i].active = false;
-                        return akis.json(200, "OK", "{\"deleted\":true}");
+                    http.WsOpcode.Text => {
+                        t = text.from_bytes(&msg.payload).unwrap();
+                        akis.ws_send_text(conn, f"akis:{t}", i32(2000));
                     }
-                    return akis.not_found();
+                    _ => {
+                        http.ws_send(conn, msg.opcode, &msg.payload, false, i32(2000));
+                    }
                 }
-                return akis.not_found();
             }
+            Err(_) => { break; }
         }
-        return akis.bad_request("invalid id");
     }
-    return akis.bad_request("invalid query");
 }
 
-func rest_response(req: http.Request, store: &mut Store) -> akis.Res {
-    if req.method == "GET" && req.path == "/health" {
-        return akis.json(200, "OK", "{\"status\":\"ok\"}");
-    }
-    if req.method == "GET" && req.path == "/items" {
-        return akis.json(200, "OK", items_json(&store.items));
-    }
-    if req.method == "POST" && req.path == "/items" {
-        if let Ok(name) = req.body_string() {
-            id = store.next_id;
-            store.next_id += 1;
-            response = akis.json(201, "Created", item_json(id, name));
-            store.items.push(Item { id: id, name: name, active: true });
-            return response;
-        }
-        return akis.bad_request("expected a UTF-8 item name");
-    }
-    if let Some(params) = akis.match_route("/items/:id", req.path) {
-        return item_response(req, params, store);
-    }
-    return akis.not_found();
-}
-
-func echo_socket(conn: &net.TcpStream, req: &http.Request) -> Result[int, String] {
-    akis.ws_upgrade(conn, req, i32(2000))?;
-    mut message = akis.ws_recv(conn, i32(3000))?;
-    while message.opcode != http.WsOpcode.Close {
-        match message.opcode {
-            http.WsOpcode.Text => {
-                text_value = text.from_bytes(&message.payload)?;
-                akis.ws_send_text(conn, f"akis:{text_value}", i32(2000))?;
-            }
-            http.WsOpcode.Binary => { http.ws_send(conn, http.WsOpcode.Binary, &message.payload, false, i32(2000))?; }
-            http.WsOpcode.Ping => { http.ws_send(conn, http.WsOpcode.Pong, &message.payload, false, i32(2000))?; }
-            _ => {}
-        }
-        message = akis.ws_recv(conn, i32(3000))?;
-    }
-    return http.ws_send(conn, http.WsOpcode.Close, &message.payload, false, i32(2000));
-}
-
-func respond(conn: &net.TcpStream, req: http.Request, store: &mut Store) -> Result[int, String] {
-    if req.method == "GET" && req.path == "/stream" {
-        akis.stream_start(conn, 200, "OK", "text/plain; charset=utf-8", i32(2000))?;
-        for chunk in ["akis-", "stream-", "ok"] { akis.stream_chunk(conn, chunk, i32(2000))?; }
-        return akis.stream_end(conn, i32(2000));
-    }
-    if req.method == "GET" && req.path == "/ws" { return echo_socket(conn, &req); }
-    method = req.method.clone();
-    mut response = rest_response(req, store);
-    akis.apply_default_headers(&mut response, method, "Akis");
-    return akis.write_res(conn, &response, i32(2000));
-}
-
-func main() -> int {
-    port_file = if arg_count() > 1 { arg(1) } else { String.new() };
-    max_requests = if arg_count() > 2 { parse_int(arg(2)).unwrap_or(0) } else { 0 };
-    accept_ms = if max_requests > 0 { i32(10000) } else { i32(-1) };
-    mut store = Store { items: Vec.new(), next_id: 1 };
-    mut served = 0;
-
-    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
-        port = listener.local_addr().port;
-        if port_file != "" {
-            write_file(port_file, f"{port}").unwrap();
-        } else {
-            print(f"Akis listening on http://127.0.0.1:{port}");
-        }
-        while max_requests <= 0 || served < max_requests {
-            result = akis.serve_one(&listener, accept_ms, i32(3000), func(conn: &net.TcpStream, req: http.Request) -> Result[int, String] {
-                return respond(conn, req, &mut store);
-            });
-            match result {
-                Ok(done) => {
-                    served += 1;
-                    if let akis.ConnectionResult.Failed(error) = done { os.eprint(f"Akis connection: {error}"); }
-                }
-                Err(error) => { os.eprint(error); return 1; }
-            }
+func main() {
+    mut port_file = String.new();
+    mut max_requests = 0;
+    mut static_root = String.from("public");
+    if arg_count() > 1 { port_file = arg(1); }
+    if arg_count() > 2 {
+        match parse_int(arg(2)) {
+            Some(n) => { max_requests = n; }
+            None => {}
         }
     }
-    return 0;
+    if arg_count() > 3 { static_root = arg(3); }
+
+    mut app = akis.new();
+    app.before(require_admin_key);
+    app.after(akis.mw_cors);
+    app.after(akis.mw_security_headers);
+    app.after(akis.mw_powered_by);
+
+    app.get("/health", health);
+    app.get("/hello/:name", greet);
+    app.post("/form", handle_form);
+    app.post("/json", handle_json);
+    app.get("/cookie", handle_cookie);
+    app.get("/admin/secret", admin_secret);
+    app.stream("/stream", stream_events);
+    app.ws("/ws", ws_echo);
+    app.static_dir("/static", &static_root);
+    app.on_not_found(custom_404);
+
+    app.listen_n("127.0.0.1", u16(0), &port_file, max_requests).unwrap();
 }

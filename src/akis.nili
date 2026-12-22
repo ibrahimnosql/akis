@@ -1,8 +1,10 @@
-// Akis: minimal native web framework for Nili over std.net, std.http and std.text.
+// Akis: Crystal Kemal / Flask-style declarative native web framework for Nili.
+// Built directly on std.net, std.http, std.json and std.text.
 import std.net;
 import std.http;
-import std.text;
 import std.json;
+import std.os;
+import std.text;
 
 pub struct Param {
     name: String,
@@ -15,7 +17,95 @@ pub struct Ctx {
     query_params: Vec[Param],
 }
 
+func hex_val(b: u8) -> int {
+    if b >= u8('0') && b <= u8('9') { return int(b - u8('0')); }
+    if b >= u8('a') && b <= u8('f') { return int(b - u8('a')) + 10; }
+    if b >= u8('A') && b <= u8('F') { return int(b - u8('A')) + 10; }
+    return -1;
+}
+
+pub func url_decode(raw: str) -> String {
+    bytes = raw.bytes();
+    n = len(bytes);
+    mut out: Vec[u8] = Vec.new();
+    mut i = 0;
+    while i < n {
+        b = bytes[i];
+        if b == u8('+') {
+            out.push(u8(' '));
+            i += 1;
+        } else if b == u8('%') && i + 2 < n {
+            hi = hex_val(bytes[i + 1]);
+            lo = hex_val(bytes[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(u8((hi << 4) | lo));
+                i += 3;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    match text.from_bytes(&out) {
+        Ok(s) => { return s; }
+        Err(_) => {
+            mut fallback = String.new();
+            for c in out { fallback.push_char(char(c)); }
+            return fallback;
+        }
+    }
+}
+
+pub func parse_query(query: str) -> Vec[Param] {
+    mut out: Vec[Param] = Vec.new();
+    if query == "" { return out; }
+    for pair in query.split("&") {
+        if pair == "" { continue; }
+        match pair.find("=") {
+            Some(idx) => {
+                out.push(Param {
+                    name: url_decode(pair.slice(0, idx)),
+                    value: url_decode(pair.slice(idx + 1, len(pair))),
+                });
+            }
+            None => {
+                out.push(Param { name: url_decode(pair.clone()), value: String.new() });
+            }
+        }
+    }
+    return out;
+}
+
+func parse_cookies(header_val: str) -> Vec[Param] {
+    mut out: Vec[Param] = Vec.new();
+    for pair in header_val.split(";") {
+        trimmed = pair.trim();
+        if trimmed == "" { continue; }
+        match trimmed.find("=") {
+            Some(idx) => {
+                out.push(Param {
+                    name: trimmed.slice(0, idx).trim(),
+                    value: trimmed.slice(idx + 1, len(trimmed)).trim(),
+                });
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+
 impl Ctx {
+    func method(&self) -> String {
+        return self.req.method.clone();
+    }
+
+    func path(&self) -> String {
+        return self.req.path.clone();
+    }
+
     func param(&self, name: str) -> Option[String] {
         for p in self.params {
             if p.name == name { return Some(p.value.clone()); }
@@ -34,8 +124,37 @@ impl Ctx {
         return self.req.header(name);
     }
 
+    func cookie(&self, name: str) -> Option[String] {
+        match self.req.header("cookie") {
+            Some(raw) => {
+                for c in parse_cookies(&raw) {
+                    if c.name == name { return Some(c.value.clone()); }
+                }
+            }
+            None => {}
+        }
+        return None;
+    }
+
+    func form(&self, name: str) -> Option[String] {
+        match self.req.body_string() {
+            Ok(body) => {
+                for pair in parse_query(&body) {
+                    if pair.name == name { return Some(pair.value.clone()); }
+                }
+            }
+            Err(_) => {}
+        }
+        return None;
+    }
+
     func body_str(&self) -> Result[String, String] {
         return self.req.body_string();
+    }
+
+    func json(&self) -> Result[json.Json, String] {
+        body = self.req.body_string()?;
+        return json.parse(&body);
     }
 }
 
@@ -56,6 +175,12 @@ impl Res {
     func set_header(mut self, name: str, value: str) {
         self.headers.push(http.Header { name: String.from(name), value: String.from(value) });
     }
+
+    func set_cookie(mut self, name: str, value: str, path: str, http_only: bool) {
+        mut val = f"{name}={value}; Path={path}";
+        if http_only { val.push("; HttpOnly"); }
+        self.headers.push(http.Header { name: String.from("Set-Cookie"), value: val });
+    }
 }
 
 pub func text(status: int, reason: str, body: str) -> Res {
@@ -64,105 +189,105 @@ pub func text(status: int, reason: str, body: str) -> Res {
     return Res { status: status, reason: String.from(reason), headers: headers, body: str_bytes(body) };
 }
 
-pub func json(status: int, reason: str, body: str) -> Res {
+pub func ok(body: str) -> Res {
+    return text(200, "OK", body);
+}
+
+pub func html(status: int, body: str) -> Res {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Content-Type"), value: String.from("text/html; charset=utf-8") });
+    return Res { status: status, reason: String.from("OK"), headers: headers, body: str_bytes(body) };
+}
+
+pub func json_res(status: int, reason: str, body: str) -> Res {
     mut headers: Vec[http.Header] = Vec.new();
     headers.push(http.Header { name: String.from("Content-Type"), value: String.from("application/json") });
     return Res { status: status, reason: String.from(reason), headers: headers, body: str_bytes(body) };
 }
 
+pub func redirect(location: str) -> Res {
+    mut headers: Vec[http.Header] = Vec.new();
+    headers.push(http.Header { name: String.from("Location"), value: String.from(location) });
+    return Res { status: 302, reason: String.from("Found"), headers: headers, body: Vec.new() };
+}
+
+pub func no_content() -> Res {
+    return Res { status: 204, reason: String.from("No Content"), headers: Vec.new(), body: Vec.new() };
+}
+
 pub func not_found() -> Res {
-    return json(404, "Not Found", "{\"error\":\"not found\"}");
+    return json_res(404, "Not Found", "{\"error\":\"not found\"}");
 }
 
 pub func bad_request(message: str) -> Res {
-    return json(400, "Bad Request", f"{{\"error\":{json.quote(message)}}}");
+    return json_res(400, "Bad Request", f"{{\"error\":\"{message}\"}}");
 }
 
-func hex_digit(byte: u8) -> int {
-    if byte >= u8('0') && byte <= u8('9') { return int(byte) - int('0'); }
-    if byte >= u8('a') && byte <= u8('f') { return 10 + int(byte) - int('a'); }
-    if byte >= u8('A') && byte <= u8('F') { return 10 + int(byte) - int('A'); }
-    return -1;
+pub func unauthorized(message: str) -> Res {
+    return json_res(401, "Unauthorized", f"{{\"error\":\"{message}\"}}");
 }
 
-func decode_component(raw: str, query: bool) -> Result[String, String] {
-    bytes = raw.bytes();
-    mut decoded: Vec[u8] = Vec.new();
-    mut changed = false;
-    mut at = 0;
-    while at < len(bytes) {
-        start = at;
-        mut byte = bytes[at];
-        at += 1;
-        if byte == u8('%') {
-            if at + 1 >= len(bytes) { return Err(String.from("incomplete percent escape")); }
-            high = hex_digit(bytes[at]);
-            low = hex_digit(bytes[at + 1]);
-            if high < 0 || low < 0 { return Err(String.from("invalid percent escape")); }
-            byte = u8(high * 16 + low);
-            at += 2;
-        } else if query && byte == u8('+') {
-            byte = u8(' ');
-        }
-        if byte < 32 || byte == 127 || (!query && (byte == u8('/') || byte == u8('\\'))) {
-            return Err(String.from("invalid character in request target"));
-        }
-        if !changed && (at - start > 1 || byte != bytes[start]) {
-            for i in 0..start { decoded.push(bytes[i]); }
-            changed = true;
-        }
-        if changed { decoded.push(byte); }
+pub func forbidden(message: str) -> Res {
+    return json_res(403, "Forbidden", f"{{\"error\":\"{message}\"}}");
+}
+
+// Built-in after-middlewares.
+pub func mw_cors(ctx: &Ctx, res: &mut Res) {
+    res.set_header("Access-Control-Allow-Origin", "*");
+    res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+}
+
+pub func mw_security_headers(ctx: &Ctx, res: &mut Res) {
+    res.set_header("X-Content-Type-Options", "nosniff");
+    res.set_header("X-Frame-Options", "DENY");
+    res.set_header("Referrer-Policy", "no-referrer");
+}
+
+pub func mw_powered_by(ctx: &Ctx, res: &mut Res) {
+    res.set_header("X-Powered-By", "Akis");
+    res.set_header("X-Request-Method", &ctx.req.method);
+}
+
+func default_not_found(ctx: &Ctx) -> Res {
+    return not_found();
+}
+
+func split_segments(path: str) -> Vec[String] {
+    mut out: Vec[String] = Vec.new();
+    mut trimmed = String.from(path);
+    if trimmed.starts_with("/") { trimmed = trimmed.slice(1, len(trimmed)); }
+    if trimmed.ends_with("/") && len(trimmed) > 0 { trimmed = trimmed.slice(0, len(trimmed) - 1); }
+    if trimmed == "" { return out; }
+    for part in trimmed.split("/") {
+        if part != "" { out.push(part.clone()); }
     }
-    if changed { return text.from_bytes(&decoded); }
-    return Ok(String.from(raw));
+    return out;
 }
 
-func split_segments(path: str, decode: bool) -> Result[Vec[String], String] {
-    if !path.starts_with("/") { return Err(String.from("expected an absolute path")); }
-    if path == "/" { return Ok(Vec.new()); }
-    end = if path.ends_with("/") { len(path) - 1 } else { len(path) };
-    if end <= 1 { return Err(String.from("empty path segment")); }
-    mut segments = path.slice(1, end).split("/");
-    for i in 0..len(segments) {
-        if segments[i] == "" { return Err(String.from("empty path segment")); }
-        if decode {
-            value = decode_component(segments[i], false)?;
-            if value == "." || value == ".." { return Err(String.from("invalid path segment")); }
-            segments[i] = value;
-        }
-    }
-    return Ok(segments);
-}
-
-func capture(params: &mut Vec[Param], name: String, value: String) -> bool {
-    if name == "" { return false; }
-    for prior in params {
-        if prior.name == name { return false; }
-    }
-    params.push(Param { name: name, value: value });
-    return true;
-}
-
-func match_segments(pat: &Vec[String], actual: &Vec[String]) -> Option[Vec[Param]] {
+// Match static segments, :param captures, and *rest wildcards.
+pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
+    pat = split_segments(pattern);
+    actual = split_segments(path);
     mut params: Vec[Param] = Vec.new();
     mut i = 0;
     while i < len(pat) {
-        if pat[i].starts_with("*") {
-            if i + 1 != len(pat) { return None; }
+        p = pat[i].clone();
+        if p.starts_with("*") {
             mut rest = String.new();
             for j in i..len(actual) {
                 if j > i { rest.push("/"); }
-                rest.push(actual[j]);
+                rest.push(actual[j].clone());
             }
-            if !capture(&mut params, pat[i].slice(1, len(pat[i])), rest) { return None; }
+            params.push(Param { name: p.slice(1, len(p)), value: rest });
             return Some(params);
         }
         if i >= len(actual) {
             return None;
         }
-        if pat[i].starts_with(":") {
-            if !capture(&mut params, pat[i].slice(1, len(pat[i])), actual[i].clone()) { return None; }
-        } else if pat[i] != actual[i] {
+        if p.starts_with(":") {
+            params.push(Param { name: p.slice(1, len(p)), value: actual[i].clone() });
+        } else if p != actual[i] {
             return None;
         }
         i += 1;
@@ -173,70 +298,259 @@ func match_segments(pat: &Vec[String], actual: &Vec[String]) -> Option[Vec[Param
     return Some(params);
 }
 
-// Paths are split before decoding, so a percent-encoded separator cannot change routing.
-pub func match_route(pattern: str, path: str) -> Option[Vec[Param]] {
-    if let Ok(pat) = split_segments(pattern, false) {
-        if let Ok(actual) = split_segments(path, true) {
-            return match_segments(&pat, &actual);
-        }
+func mime_type(path: str) -> str {
+    if path.ends_with(".html") || path.ends_with(".htm") { return "text/html; charset=utf-8"; }
+    if path.ends_with(".css") { return "text/css; charset=utf-8"; }
+    if path.ends_with(".js") { return "application/javascript; charset=utf-8"; }
+    if path.ends_with(".json") { return "application/json"; }
+    if path.ends_with(".svg") { return "image/svg+xml"; }
+    if path.ends_with(".png") { return "image/png"; }
+    return "text/plain; charset=utf-8";
+}
+
+struct Route {
+    method: String,
+    pattern: String,
+    handler: func(&Ctx) -> Res,
+}
+
+struct StreamRoute {
+    pattern: String,
+    handler: func(&net.TcpStream, &Ctx),
+}
+
+struct WsRoute {
+    pattern: String,
+    handler: func(&net.TcpStream, &Ctx),
+}
+
+struct StaticMount {
+    prefix: String,
+    dir: String,
+}
+
+pub struct App {
+    routes: Vec[Route],
+    streams: Vec[StreamRoute],
+    websockets: Vec[WsRoute],
+    statics: Vec[StaticMount],
+    befores: Vec[func(&Ctx) -> Option[Res]],
+    afters: Vec[func(&Ctx, &mut Res)],
+    not_found_handler: func(&Ctx) -> Res,
+    read_timeout_ms: i32,
+    write_timeout_ms: i32,
+}
+
+pub func new() -> App {
+    return App {
+        routes: Vec.new(),
+        streams: Vec.new(),
+        websockets: Vec.new(),
+        statics: Vec.new(),
+        befores: Vec.new(),
+        afters: Vec.new(),
+        not_found_handler: default_not_found,
+        read_timeout_ms: i32(5000),
+        write_timeout_ms: i32(5000),
+    };
+}
+
+pub func make_ctx(req: http.Request, params: Vec[Param]) -> Ctx {
+    qp = parse_query(&req.query);
+    return Ctx { req: req, params: params, query_params: qp };
+}
+
+func clone_req(req: &http.Request) -> http.Request {
+    mut headers: Vec[http.Header] = Vec.new();
+    for h in req.headers {
+        headers.push(http.Header { name: h.name.clone(), value: h.value.clone() });
     }
-    return None;
+    mut body: Vec[u8] = Vec.new();
+    for b in req.body { body.push(b); }
+    return http.Request {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        query: req.query.clone(),
+        version: req.version.clone(),
+        headers: headers,
+        body: body,
+    };
 }
 
-pub func parse_query(query: str) -> Result[Vec[Param], String] {
-    mut out: Vec[Param] = Vec.new();
-    if query == "" { return Ok(out); }
-    for pair in query.split("&") {
-        if pair == "" { continue; }
-        match pair.find("=") {
-            Some(idx) => {
-                name = decode_component(pair.slice(0, idx), true)?;
-                value = decode_component(pair.slice(idx + 1, len(pair)), true)?;
-                out.push(Param { name: name, value: value });
-            }
-            None => {
-                out.push(Param { name: decode_component(pair, true)?, value: String.new() });
-            }
-        }
+impl App {
+    func route(mut self, method: str, pattern: str, handler: func(&Ctx) -> Res) {
+        self.routes.push(Route { method: String.from(method), pattern: String.from(pattern), handler: handler });
     }
-    return Ok(out);
-}
 
-pub func make_ctx(req: http.Request, params: Vec[Param]) -> Result[Ctx, String] {
-    qp = parse_query(&req.query)?;
-    return Ok(Ctx { req: req, params: params, query_params: qp });
-}
+    func get(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("GET", pattern, handler); }
+    func post(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("POST", pattern, handler); }
+    func put(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("PUT", pattern, handler); }
+    func patch(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("PATCH", pattern, handler); }
+    func delete(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("DELETE", pattern, handler); }
+    func options(mut self, pattern: str, handler: func(&Ctx) -> Res) { self.route("OPTIONS", pattern, handler); }
 
-pub func apply_default_headers(res: &mut Res, method: str, server_name: str) {
-    res.headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from(server_name) });
-    res.headers.push(http.Header { name: String.from("X-Request-Method"), value: String.from(method) });
-}
+    func stream(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx)) {
+        self.streams.push(StreamRoute { pattern: String.from(pattern), handler: handler });
+    }
 
-pub func write_res(stream: &net.TcpStream, res: &Res, timeout_ms: i32) -> Result[int, String] {
-    return http.write_response(stream, res.status, &res.reason, &res.headers, &res.body, timeout_ms);
-}
+    func ws(mut self, pattern: str, handler: func(&net.TcpStream, &Ctx)) {
+        self.websockets.push(WsRoute { pattern: String.from(pattern), handler: handler });
+    }
 
-pub enum ConnectionResult { Served, Rejected, Failed(String) }
+    func static_dir(mut self, prefix: str, fs_dir: str) {
+        self.statics.push(StaticMount { prefix: String.from(prefix), dir: String.from(fs_dir) });
+    }
 
-// Listener errors go to the accept loop. Request and handler errors close only this connection.
-pub func serve_one(listener: &net.TcpListener, accept_ms: i32, io_ms: i32,
-                   handler: &func(&net.TcpStream, http.Request) -> Result[int, String]) -> Result[ConnectionResult, String] {
-    using stream = listener.accept_timeout(accept_ms)? {
-        match http.read_request(&stream, io_ms) {
-            Ok(request) => {
-                match handler(&stream, request) {
-                    Ok(_) => { return Ok(ConnectionResult.Served); }
-                    Err(error) => { return Ok(ConnectionResult.Failed(error)); }
+    func before(mut self, mw: func(&Ctx) -> Option[Res]) {
+        self.befores.push(mw);
+    }
+
+    func after(mut self, mw: func(&Ctx, &mut Res)) {
+        self.afters.push(mw);
+    }
+
+    func on_not_found(mut self, handler: func(&Ctx) -> Res) {
+        self.not_found_handler = handler;
+    }
+
+    func serve_static(&self, path: str) -> Option[Res] {
+        for mount in self.statics {
+            mut pfx = mount.prefix.clone();
+            if pfx.ends_with("/") && len(pfx) > 1 { pfx = pfx.slice(0, len(pfx) - 1); }
+            if path == pfx || path.starts_with(f"{pfx}/") {
+                mut rel = if len(path) > len(pfx) { path.slice(len(pfx) + 1, len(path)) } else { String.from("index.html") };
+                if rel == "" { rel = String.from("index.html"); }
+                if rel.contains("..") || rel.contains("\0") || rel.contains("\\") {
+                    return Some(forbidden("path traversal rejected"));
+                }
+                full = os.path_join(&mount.dir, &rel);
+                match read_file(&full) {
+                    Ok(content) => {
+                        mut headers: Vec[http.Header] = Vec.new();
+                        headers.push(http.Header { name: String.from("Content-Type"), value: String.from(mime_type(&rel)) });
+                        return Some(Res { status: 200, reason: String.from("OK"), headers: headers, body: str_bytes(&content) });
+                    }
+                    Err(_) => {
+                        return Some(not_found());
+                    }
                 }
             }
-            Err(_) => {
-                response = bad_request("invalid request");
-                match write_res(&stream, &response, io_ms) {
-                    Ok(_) => { return Ok(ConnectionResult.Rejected); }
-                    Err(error) => { return Ok(ConnectionResult.Failed(error)); }
+        }
+        return None;
+    }
+
+    func dispatch(&self, req: &http.Request) -> Res {
+        base_ctx = make_ctx(clone_req(req), Vec.new());
+        for mw in self.befores {
+            match mw(&base_ctx) {
+                Some(early) => {
+                    mut out = early;
+                    for amw in self.afters { amw(&base_ctx, &mut out); }
+                    return out;
+                }
+                None => {}
+            }
+        }
+
+        for r in self.routes {
+            if r.method == req.method {
+                match match_route(&r.pattern, &req.path) {
+                    Some(params) => {
+                        ctx = make_ctx(clone_req(req), params);
+                        mut out = r.handler(&ctx);
+                        for amw in self.afters { amw(&ctx, &mut out); }
+                        return out;
+                    }
+                    None => {}
                 }
             }
         }
+
+        if req.method == "GET" {
+            match self.serve_static(&req.path) {
+                Some(static_res) => {
+                    mut out = static_res;
+                    for amw in self.afters { amw(&base_ctx, &mut out); }
+                    return out;
+                }
+                None => {}
+            }
+        }
+
+        nf = self.not_found_handler;
+        mut out = nf(&base_ctx);
+        for amw in self.afters { amw(&base_ctx, &mut out); }
+        return out;
+    }
+
+    func listen(&self, host: str, port: u16) -> Result[int, String] {
+        return self.listen_n(host, port, "", 0);
+    }
+
+    func listen_n(&self, host: str, port: u16, port_file: str, max_requests: int) -> Result[int, String] {
+        using listener = net.tcp_listen(host, port)? {
+            bound = listener.local_addr().port;
+            if port_file != "" {
+                write_file(port_file, f"{bound}")?;
+            } else {
+                print(f"Akis listening on http://{host}:{bound}");
+            }
+            mut served = 0;
+            while max_requests <= 0 || served < max_requests {
+                match listener.accept_timeout(i32(15000)) {
+                    Ok(conn) => {
+                        using c = conn {
+                            match http.read_request(&c, self.read_timeout_ms) {
+                                Ok(req) => {
+                                    served += 1;
+                                    mut handled = false;
+                                    if req.method == "GET" {
+                                        for sr in self.streams {
+                                            match match_route(&sr.pattern, &req.path) {
+                                                Some(params) => {
+                                                    ctx = make_ctx(clone_req(&req), params);
+                                                    sr.handler(&c, &ctx);
+                                                    handled = true;
+                                                    break;
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        if !handled {
+                                            for wr in self.websockets {
+                                                match match_route(&wr.pattern, &req.path) {
+                                                    Some(params) => {
+                                                        ctx = make_ctx(clone_req(&req), params);
+                                                        match http.ws_upgrade(&c, &req, self.write_timeout_ms) {
+                                                            Ok(_) => { wr.handler(&c, &ctx); }
+                                                            Err(_) => {}
+                                                        }
+                                                        handled = true;
+                                                        break;
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !handled {
+                                        res = self.dispatch(&req);
+                                        http.write_response(&c, res.status, &res.reason, &res.headers, &res.body, self.write_timeout_ms);
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if max_requests > 0 && e.contains("timed out") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(0);
     }
 }
 
@@ -254,10 +568,6 @@ pub func stream_chunk(stream: &net.TcpStream, text_chunk: str, timeout_ms: i32) 
 
 pub func stream_end(stream: &net.TcpStream, timeout_ms: i32) -> Result[int, String] {
     return http.write_chunked_end(stream, timeout_ms);
-}
-
-pub func ws_upgrade(stream: &net.TcpStream, req: &http.Request, timeout_ms: i32) -> Result[int, String] {
-    return http.ws_upgrade(stream, req, timeout_ms);
 }
 
 pub func ws_send_text(stream: &net.TcpStream, message: str, timeout_ms: i32) -> Result[int, String] {
